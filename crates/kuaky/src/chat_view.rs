@@ -2839,14 +2839,21 @@ impl Render for ChatView {
             .px_6()
             .pt_4()
             .when(turns.is_empty() && matches!(self.status, ChatStatus::Ready | ChatStatus::Connecting), |d| {
+                let resuming = self.status == ChatStatus::Connecting && self.launch.resume.is_some();
                 d.child(
                     v_flex()
                         .pt_16()
                         .gap_1()
                         .items_center()
                         .text_color(style::faint())
-                        .child(div().text_base().text_color(style::muted()).child(format!("Start a conversation with {}", self.launch.label)))
-                        .child(div().text_xs().child("Mention files with @, run agent commands with /, paste images with ⌘V.")),
+                        .child(div().text_base().text_color(style::muted()).child(if resuming {
+                            format!("Loading conversation from {}…", self.launch.label)
+                        } else {
+                            format!("Start a conversation with {}", self.launch.label)
+                        }))
+                        .when(!resuming, |d| {
+                            d.child(div().text_xs().child("Mention files with @, run agent commands with /, paste images with ⌘V."))
+                        }),
                 )
             })
             .children(turns.iter().enumerate().map(|(i, t)| self.render_turn(i, t, i < live_upto, i + 1 == count, cx)));

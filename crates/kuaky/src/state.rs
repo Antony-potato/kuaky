@@ -216,14 +216,44 @@ pub struct SavedSession {
 struct Persisted(State);
 impl Global for Persisted {}
 
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static PENDING_WRITE: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
+
+fn write_atomic(path: &std::path::Path, json: &str) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn flush_pending() {
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let next = PENDING_WRITE.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some((path, json)) = next else { break };
+        write_atomic(&path, &json);
+    }
+}
+
 fn path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("kuaky").join("state.json"))
 }
 
 pub fn init(cx: &mut App) {
     let state = path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|p| match std::fs::read_to_string(&p) {
+            Ok(s) => match serde_json::from_str(&s) {
+                Ok(state) => Some(state),
+                Err(err) => {
+                    tracing::warn!(path = %p.display(), %err, "failed to parse state.json; starting with default state");
+                    None
+                }
+            },
+            Err(_) => None,
+        })
         .unwrap_or_default();
     cx.set_global(Persisted(state));
 }
@@ -242,21 +272,40 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut State)) {
         return;
     }
     let Some(path) = path() else { return };
-    cx.background_executor()
-        .spawn(async move {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
-        })
-        .detach();
+    *PENDING_WRITE.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, json));
+    cx.background_executor().spawn(async move { flush_pending() }).detach();
 }
 
 pub fn touch_recent(state: &mut State, project: &str) {
     state.recent.retain(|r| r.path != project);
     state.recent.insert(0, RecentProject { path: project.to_string(), opened: jiff::Timestamp::now().as_second() });
     state.recent.truncate(MAX_RECENT);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_flushes_preserve_latest_valid_state() {
+        let dir = std::env::temp_dir().join(format!("kuaky-state-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("state.json");
+
+        let mut handles = Vec::new();
+        for i in 0..32u32 {
+            let mut st = State::default();
+            st.left_width = Some(i as f32);
+            let json = serde_json::to_string_pretty(&st).unwrap();
+            *PENDING_WRITE.lock().unwrap() = Some((file.clone(), json));
+            handles.push(std::thread::spawn(flush_pending));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let content = std::fs::read_to_string(&file).unwrap();
+        let parsed: State = serde_json::from_str(&content).expect("state.json must stay valid JSON");
+        assert_eq!(parsed.left_width, Some(31.0), "latest snapshot must win");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

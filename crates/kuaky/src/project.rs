@@ -52,6 +52,7 @@ pub use metro::LiveSummary;
 struct ChatOpts {
     resume: Option<String>,
     uid: Option<String>,
+    title: Option<String>,
     line: Option<String>,
     draft: Option<String>,
     role: Option<String>,
@@ -488,6 +489,8 @@ pub struct ProjectView {
     mini_map_collapsed: bool,
     /// Shown in the window (other projects stay open in the background).
     visible: bool,
+    /// Suppresses intermediate `persist()` calls while restoring saved files/sessions in `new`.
+    restoring: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -631,6 +634,7 @@ impl ProjectView {
             pr_session_closed: None,
             mini_map_collapsed: false,
             visible: true,
+            restoring: true,
             _subs: vec![sub, graph_sub, layout_sub, right_split_sub, lsp_sub],
         };
         this._subs.push(actions_sub);
@@ -672,6 +676,8 @@ impl ProjectView {
             this.previous.insert(0, session);
             this.resume(0, window, cx);
         }
+        this.restoring = false;
+        this.persist(cx);
         this
     }
 
@@ -709,6 +715,9 @@ impl ProjectView {
 
     /// Saves open files and sessions for this project.
     fn persist(&self, cx: &mut Context<Self>) {
+        if self.restoring {
+            return;
+        }
         let files: Vec<String> = self
             .tabs
             .iter()
@@ -743,7 +752,9 @@ impl ProjectView {
                 }
                 TabKind::Chat { view, harness } => {
                     let v = view.read(cx);
-                    v.session.as_ref()?;
+                    // Preserve resumed chats even before `session/load` finishes (or if it failed),
+                    // so opening another tab or restarting kuaky never drops still-connecting chats.
+                    let conversation = v.session.clone().or_else(|| v.launch.resume.clone())?;
                     Some(SavedSession {
                         uid: Some(v.uid.clone()),
                         harness: harness.key().to_string(),
@@ -751,7 +762,7 @@ impl ProjectView {
                         worktree: None,
                         custom_name: v.title.clone(),
                         custom_color: None,
-                        conversation: v.session.clone(),
+                        conversation: Some(conversation),
                         chat: true,
                         open: true,
                         from_history: false,
@@ -794,12 +805,25 @@ impl ProjectView {
             return;
         }
         let saved = self.previous.remove(index);
-        let Some(harness) = Harness::from_key(&saved.harness) else { return };
+        let Some(harness) = Harness::from_key(&saved.harness) else {
+            self.previous.insert(index, saved);
+            return;
+        };
         let cwd = PathBuf::from(&saved.cwd);
         let cwd = if cwd.is_dir() { cwd } else { self.root.clone() };
         if saved.chat {
-            let opts = ChatOpts { resume: saved.conversation.clone(), uid: saved.uid.clone(), cwd: Some(cwd), ..Default::default() };
-            self.open_chat_with(harness, opts, window, cx);
+            let opts = ChatOpts {
+                resume: saved.conversation.clone(),
+                uid: saved.uid.clone(),
+                title: saved.custom_name.clone(),
+                cwd: Some(cwd),
+                ..Default::default()
+            };
+            if !self.open_chat_with(harness, opts, window, cx) {
+                tracing::warn!(harness = harness.key(), "could not reopen chat session; keeping in previous");
+                self.previous.insert(index, saved);
+                self.persist(cx);
+            }
             return;
         }
         let opts = SpawnOpts {
@@ -1606,10 +1630,10 @@ impl ProjectView {
     }
 
     /// Opens kuaky's own chat (ACP) with an agent, attached to a metro line.
-    fn open_chat_with(&mut self, harness: Harness, opts: ChatOpts, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_chat_with(&mut self, harness: Harness, opts: ChatOpts, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.new_session_menu = false;
         let Some((program, args)) = self.chat_agents.get(&harness).cloned().or_else(|| harness.chat_command()) else {
-            return;
+            return false;
         };
         let cwd = opts.cwd.clone().filter(|c| c.is_dir()).unwrap_or_else(|| self.root.clone());
         // El uid va en las herramientas de kuaky (así sabe qué sesión las llama).
@@ -1625,7 +1649,12 @@ impl ProjectView {
             background: opts.background,
         };
         let view = cx.new(|cx| ChatView::new(launch, window, cx));
-        view.update(cx, |v, _| v.uid = uid.clone());
+        view.update(cx, |v, _| {
+            v.uid = uid.clone();
+            if let Some(title) = opts.title.clone().filter(|t| !t.is_empty()) {
+                v.title = Some(title);
+            }
+        });
         let line_id = opts
             .line
             .filter(|l| self.lines.get(l).is_some())
@@ -1739,6 +1768,7 @@ impl ProjectView {
         } else {
             self.push_tab(TabKind::Chat { view, harness }, window, cx);
         }
+        true
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
