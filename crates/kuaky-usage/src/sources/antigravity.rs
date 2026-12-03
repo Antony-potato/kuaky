@@ -10,7 +10,11 @@
 use super::{Interner, Source};
 use crate::{Agent, UsageEvent};
 use rusqlite::{Connection, OpenFlags};
-use std::path::{Path, PathBuf};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 pub struct Antigravity {
     dir: Option<PathBuf>,
@@ -33,10 +37,11 @@ impl Source for Antigravity {
 
     fn load(&self) -> anyhow::Result<Vec<UsageEvent>> {
         let Some(dir) = &self.dir else { return Ok(Vec::new()) };
+        let projects = load_project_map(dir);
         let mut out = Vec::new();
         let mut interner = Interner::default();
         for db in super::files_with_ext(dir, "db") {
-            match read_db(&db, &mut interner) {
+            match read_db(&db, &projects, &mut interner) {
                 Ok(mut events) => out.append(&mut events),
                 Err(err) => tracing::warn!(db = %db.display(), %err, "no se pudo leer Antigravity"),
             }
@@ -45,10 +50,87 @@ impl Source for Antigravity {
     }
 }
 
-fn read_db(path: &Path, interner: &mut Interner) -> anyhow::Result<Vec<UsageEvent>> {
+/// Mapea ID de conversación → ruta del proyecto leyendo `../cache/conversation_metadata.json`
+/// y `../cache/last_conversations.json` (mismos archivos que usa `agent_history`).
+fn load_project_map(conversations_dir: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(cache_dir) = conversations_dir.parent().map(|p| p.join("cache")) else {
+        return map;
+    };
+    if let Some(meta) = std::fs::read_to_string(cache_dir.join("conversation_metadata.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    {
+        if let Some(convs) = meta.get("conversations").and_then(Value::as_object) {
+            for (id, entry) in convs {
+                let summary = entry.get("summary").unwrap_or(entry);
+                if let Some(uri) = summary
+                    .get("WorkspaceURIs")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                {
+                    if let Some(path) = file_uri_to_path(uri) {
+                        map.insert(id.clone(), path);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(last) = std::fs::read_to_string(cache_dir.join("last_conversations.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    {
+        if let Some(obj) = last.as_object() {
+            for (folder, id_val) in obj {
+                if let Some(id) = id_val.as_str() {
+                    map.entry(id.to_string()).or_insert_with(|| folder.trim_end_matches(['/', '\\']).to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn file_uri_to_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://").unwrap_or(uri);
+    let trimmed = rest.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Percent-decode UTF-8 bytes (e.g. `%20` → space).
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn read_db(path: &Path, projects: &HashMap<String, String>, interner: &mut Interner) -> anyhow::Result<Vec<UsageEvent>> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let session = interner.get(&path.file_stem().unwrap_or_default().to_string_lossy());
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let session = interner.get(&stem);
+    let project = projects.get(stem.as_ref()).map(|p| interner.get(p));
     let fallback_ts = std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -72,7 +154,7 @@ fn read_db(path: &Path, interner: &mut Interner) -> anyhow::Result<Vec<UsageEven
             ts,
             model: interner.get(model),
             session: session.clone(),
-            project: None,
+            project: project.clone(),
             input,
             output: output + reasoning,
             cache_read: 0,
@@ -212,21 +294,30 @@ mod tests {
         let meta = [field_bytes(19, b"gemini-4-argon"), field_bytes(4, &tokens), field_bytes(30, &time)].concat();
         let data = field_bytes(1, &meta);
 
-        let dir = std::env::temp_dir().join(format!("kuaky-agy-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("kuaky-agy-{}", std::process::id()));
+        let dir = base.join("conversations");
+        let cache = base.join("cache");
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("conversation_metadata.json"),
+            r#"{"conversations":{"conv-1":{"summary":{"WorkspaceURIs":["file:///Users/me/my%20app"]}}}}"#,
+        )
+        .unwrap();
         let conn = Connection::open(dir.join("conv-1.db")).unwrap();
         conn.execute_batch("CREATE TABLE gen_metadata (idx INTEGER, data BLOB);").unwrap();
         conn.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [&data]).unwrap();
         conn.execute("INSERT INTO gen_metadata VALUES (1, ?1)", [&b"\xff\xff"[..]]).unwrap();
         drop(conn);
 
-        let events = Antigravity::with_dir(dir.clone()).load().unwrap();
-        std::fs::remove_dir_all(&dir).ok();
+        let events = Antigravity::with_dir(dir).load().unwrap();
+        std::fs::remove_dir_all(&base).ok();
         assert_eq!(events.len(), 1);
         assert_eq!(&*events[0].model, "gemini-4-argon");
         assert_eq!(events[0].input, 1200);
         assert_eq!(events[0].output, 100);
         assert_eq!(events[0].ts.as_second(), 1_795_000_000);
         assert_eq!(&*events[0].session, "conv-1");
+        assert_eq!(events[0].project.as_deref(), Some("/Users/me/my app"));
     }
 }

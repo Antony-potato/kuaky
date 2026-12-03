@@ -56,6 +56,21 @@ impl AgentLimits {
     pub fn has_any(&self) -> bool {
         self.windows().next().is_some()
     }
+
+    /// Merges missing windows from `previous` (only if not yet reset as of `now`),
+    /// so a partial update carrying only `seven_day` never erases `five_hour` (or vice versa).
+    pub fn merge_with(&self, previous: &AgentLimits, now: Timestamp) -> AgentLimits {
+        let keep = |fresh: &Option<RateWindow>, old: &Option<RateWindow>| -> Option<RateWindow> {
+            fresh.clone().or_else(|| old.as_ref().filter(|w| w.resets_at.is_none_or(|r| r > now)).cloned())
+        };
+        AgentLimits {
+            agent: self.agent,
+            primary: keep(&self.primary, &previous.primary),
+            secondary: keep(&self.secondary, &previous.secondary),
+            model_week: keep(&self.model_week, &previous.model_week),
+            updated_at: self.updated_at.or(previous.updated_at),
+        }
+    }
 }
 
 /// Path where kuaky's Claude Code statusline wrapper writes the latest JSON payload.
@@ -106,23 +121,42 @@ pub fn parse_claude_statusline(json_text: &str, updated_at: Option<Timestamp>) -
     limits.has_any().then_some(limits)
 }
 
+fn parse_unified_window(label: &str, w: &Value) -> Option<RateWindow> {
+    let used = w
+        .get("utilization")
+        .and_then(Value::as_f64)
+        .map(|u| if u <= 1.0 { u * 100.0 } else { u })
+        .or_else(|| {
+            w.get("used_percentage")
+                .or_else(|| w.get("used_percent"))
+                .or_else(|| w.get("usedPercentage"))
+                .and_then(Value::as_f64)
+        })?;
+    let resets_at = w.get("resetsAt").or_else(|| w.get("resets_at")).and_then(parse_timestamp);
+    Some(RateWindow::from_used(label, used, resets_at))
+}
+
 /// Parses the `rate_limit_info` Claude Code sends after each reply (in ACP, the
-/// `_meta["_claude/rateLimit"]` of `usage_update`). Its `unifiedWindows` hold every
-/// window, with `utilization` as a fraction of the limit.
+/// `_meta["_claude/rateLimit"]` of `usage_update`). Supports both `unifiedWindows`
+/// (all windows at once) and single-window top-level payloads (`rateLimitType` + `utilization`).
 pub fn parse_claude_rate_info(info: &Value, updated_at: Option<Timestamp>) -> Option<AgentLimits> {
-    let windows = info.get("unifiedWindows")?;
-    let window = |key: &str, label: &str| {
-        let w = windows.get(key)?;
-        let used = w.get("utilization")?.as_f64()? * 100.0;
-        Some(RateWindow::from_used(label, used, w.get("resetsAt").and_then(parse_timestamp)))
-    };
-    let limits = AgentLimits {
-        agent: Agent::ClaudeCode,
-        primary: window("five_hour", "5h"),
-        secondary: window("seven_day", "week"),
-        model_week: window(FABLE_KEY, "Fable"),
-        updated_at,
-    };
+    let windows = info.get("unifiedWindows");
+    let window = |key: &str, label: &str| windows.and_then(|ws| ws.get(key)).and_then(|w| parse_unified_window(label, w));
+    let mut primary = window("five_hour", "5h");
+    let mut secondary = window("seven_day", "week");
+    let mut model_week = window(FABLE_KEY, "Fable");
+
+    // Top-level single-window payload (e.g. `{"rateLimitType":"five_hour","utilization":0.2,"resetsAt":...}`).
+    if let Some(kind) = info.get("rateLimitType").or_else(|| info.get("rate_limit_type")).and_then(Value::as_str) {
+        match kind {
+            "five_hour" if primary.is_none() => primary = parse_unified_window("5h", info),
+            "seven_day" if secondary.is_none() => secondary = parse_unified_window("week", info),
+            k if k == FABLE_KEY && model_week.is_none() => model_week = parse_unified_window("Fable", info),
+            _ => {}
+        }
+    }
+
+    let limits = AgentLimits { agent: Agent::ClaudeCode, primary, secondary, model_week, updated_at };
     limits.has_any().then_some(limits)
 }
 
@@ -137,14 +171,19 @@ pub fn claude_limits_json(limits: &AgentLimits) -> String {
     json!({ "rate_limits": rl }).to_string()
 }
 
-/// Saves Claude limits where every view reads them (replacing the file in one step).
+/// Saves Claude limits where every view reads them, preserving unexpired windows
+/// from the previous snapshot when a partial update arrives.
 pub fn save_claude_limits(limits: &AgentLimits) -> std::io::Result<()> {
     let path = claude_limits_path().ok_or_else(|| std::io::Error::other("no config folder"))?;
+    let merged = match std::fs::read_to_string(&path).ok().and_then(|t| parse_claude_statusline(&t, file_mtime(&path))) {
+        Some(prev) => limits.merge_with(&prev, Timestamp::now()),
+        None => limits.clone(),
+    };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
-    std::fs::write(&tmp, claude_limits_json(limits))?;
+    std::fs::write(&tmp, claude_limits_json(&merged))?;
     std::fs::rename(&tmp, &path)
 }
 
@@ -386,6 +425,39 @@ mod tests {
         let s = limits.secondary.unwrap();
         assert_eq!(s.label, "week");
         assert_eq!(s.used_pct, 12.5);
+    }
+
+    #[test]
+    fn parses_top_level_single_window_and_merges_unexpired() {
+        let now: Timestamp = "2026-11-23T14:00:00Z".parse().unwrap();
+        let future = now.as_second() + 7200;
+        let past = now.as_second() - 60;
+        let five_h = parse_claude_rate_info(
+            &serde_json::json!({ "rateLimitType": "five_hour", "utilization": 0.25, "resetsAt": future }),
+            Some(now),
+        )
+        .unwrap();
+        assert!((five_h.primary.as_ref().unwrap().used_pct - 25.0).abs() < 0.01);
+
+        // Partial update with only seven_day preserves unexpired five_hour.
+        let week_only = parse_claude_rate_info(
+            &serde_json::json!({ "unifiedWindows": { "seven_day": { "utilization": 0.05, "resetsAt": future } } }),
+            Some(now),
+        )
+        .unwrap();
+        let merged = week_only.merge_with(&five_h, now);
+        assert!((merged.primary.as_ref().unwrap().used_pct - 25.0).abs() < 0.01);
+        assert!((merged.secondary.as_ref().unwrap().used_pct - 5.0).abs() < 0.01);
+
+        // Expired five_hour is dropped on merge.
+        let expired_5h = parse_claude_rate_info(
+            &serde_json::json!({ "rateLimitType": "five_hour", "utilization": 0.9, "resetsAt": past }),
+            Some(now),
+        )
+        .unwrap();
+        let merged_expired = week_only.merge_with(&expired_5h, now);
+        assert!(merged_expired.primary.is_none());
+        assert!(merged_expired.secondary.is_some());
     }
 
     #[test]

@@ -66,3 +66,16 @@ pub fn ui(name: &'static str, size: Pixels, color: impl Into<Hsla>) -> Svg {
         .flex_none()
         .text_color(color.into())
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AssetSource, assets::AllAssets};
+
+    #[test]
+    fn sidebar_and_panel_icons_exist() {
+        for name in ["archive", "search", "pin", "arrow-up", "arrow-down", "maximize-2", "route", "terminal"] {
+            let path = format!("icons/{name}.svg");
+            assert!(AllAssets.load(&path).ok().flatten().is_some(), "missing bundled icon: {path}");
+        }
+    }
+}

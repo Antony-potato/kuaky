@@ -367,6 +367,13 @@ impl SidePanel {
 }
 
 /// Summary of an agent session that ran in this project.
+/// Sección del panel derecho expandida para ocupar todo el alto.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RightExpanded {
+    Map,
+    Terminals,
+}
+
 struct ActivityRow {
     agent: Agent,
     model: Arc<str>,
@@ -422,6 +429,7 @@ pub struct ProjectView {
     previous_expanded: bool,
     activity_open: bool,
     activity: Vec<ActivityRow>,
+    today_by_agent: HashMap<Agent, (u64, u64)>,
     limits: Vec<AgentLimits>,
     focus: FocusHandle,
     /// Previous sessions from the last time this project was open.
@@ -469,6 +477,13 @@ pub struct ProjectView {
     subagents_open: std::collections::HashSet<String>,
     /// Líneas (id) cuyas sub-líneas están plegadas en la barra izquierda; se guarda con el proyecto.
     collapsed_lines: std::collections::HashSet<String>,
+    /// Líneas (id) fijadas arriba en la barra izquierda; se guarda con el proyecto.
+    pinned_lines: std::collections::HashSet<String>,
+    /// Muestra líneas archivadas en la barra izquierda en lugar de sesiones activas.
+    sessions_archived_view: bool,
+    /// Buscador rápido de sesiones/archivados abierto en la barra izquierda.
+    session_search_open: bool,
+    session_search: Entity<InputState>,
     /// Filtro de fecha en la barra izquierda de sesiones; se guarda con el proyecto.
     session_filter: DateFilter,
     session_filter_menu: bool,
@@ -487,6 +502,9 @@ pub struct ProjectView {
     pr_session_menu: Option<u64>,
     pr_session_closed: Option<Instant>,
     mini_map_collapsed: bool,
+    right_map_split: Entity<ResizableState>,
+    right_expanded: Option<RightExpanded>,
+    right_terminals_collapsed: bool,
     /// Shown in the window (other projects stay open in the background).
     visible: bool,
     /// Suppresses intermediate `persist()` calls while restoring saved files/sessions in `new`.
@@ -542,6 +560,15 @@ impl ProjectView {
                 });
             }
         });
+        let right_map_split = cx.new(|_| ResizableState::default());
+        let right_map_split_sub = cx.subscribe(&right_map_split, |_, split, _: &ResizablePanelEvent, cx| {
+            let sizes = split.read(cx).sizes().clone();
+            if sizes.len() == 2 {
+                state::update(cx, |s| {
+                    s.right_map_height = Some(f32::from(sizes[1]));
+                });
+            }
+        });
         let key = root.to_string_lossy().into_owned();
         state::update(cx, |s| state::touch_recent(s, &key));
         let saved = state::get(cx).projects.get(&key).cloned().unwrap_or_default();
@@ -558,6 +585,12 @@ impl ProjectView {
         }).collect();
         let previous = with_agent_history(closed, &root);
         let key_path = root.clone();
+        let session_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter sessions…"));
+        let session_search_sub = cx.subscribe(&session_search, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let lsp = cx.new(|_| crate::lsp::LspStore::new(root.clone()));
         let lsp_sub = cx.subscribe_in(&lsp, window, |this, _, ev: &crate::lsp::LspStoreEvent, window, cx| match ev {
             crate::lsp::LspStoreEvent::OpenLocation { path, line, column } => {
@@ -565,7 +598,8 @@ impl ProjectView {
             }
         });
         let mut this = Self {
-            activity: usage.map(|u| activity_for(&root, &u)).unwrap_or_default(),
+            activity: usage.as_deref().map(|u| activity_for(&root, u)).unwrap_or_default(),
+            today_by_agent: usage.as_deref().map(|u| today_usage_by_agent(u)).unwrap_or_default(),
             root,
             repo,
             tabs: Vec::new(),
@@ -619,6 +653,10 @@ impl ProjectView {
             session_prs: HashMap::new(),
             subagents_open: saved.subagents_open.iter().cloned().collect(),
             collapsed_lines: saved.collapsed_lines.iter().cloned().collect(),
+            pinned_lines: saved.pinned_lines.iter().cloned().collect(),
+            sessions_archived_view: false,
+            session_search_open: false,
+            session_search,
             session_filter: DateFilter::from_key(&saved.session_filter),
             session_filter_menu: false,
             session_filter_pick_day: false,
@@ -633,9 +671,12 @@ impl ProjectView {
             pr_session_menu: None,
             pr_session_closed: None,
             mini_map_collapsed: false,
+            right_map_split,
+            right_expanded: None,
+            right_terminals_collapsed: false,
             visible: true,
             restoring: true,
-            _subs: vec![sub, graph_sub, layout_sub, right_split_sub, lsp_sub],
+            _subs: vec![sub, graph_sub, layout_sub, right_split_sub, right_map_split_sub, session_search_sub, lsp_sub],
         };
         this._subs.push(actions_sub);
         let actions_obs = cx.observe(&this.actions, |_, _, cx| cx.notify());
@@ -695,6 +736,9 @@ impl ProjectView {
             Some(TabKind::Terminal { view, .. }) => {
                 let handle = view.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
+            }
+            Some(TabKind::Chat { view, .. }) => {
+                view.update(cx, |v, cx| v.on_activated(window, cx));
             }
             _ => window.focus(&self.focus, cx),
         }
@@ -785,6 +829,8 @@ impl ProjectView {
         subagents_open.sort();
         let mut collapsed_lines: Vec<String> = self.collapsed_lines.iter().filter(|id| self.lines.get(id).is_some()).cloned().collect();
         collapsed_lines.sort();
+        let mut pinned_lines: Vec<String> = self.pinned_lines.iter().filter(|id| self.lines.get(id).is_some()).cloned().collect();
+        pinned_lines.sort();
         let session_filter = self.session_filter.to_key();
         let canvas = self.tabs.iter().find_map(|t| match &t.kind {
             TabKind::Canvas(v) => Some(v.read(cx).current().unwrap_or_default()),
@@ -796,7 +842,10 @@ impl ProjectView {
         });
         let key = self.root.to_string_lossy().into_owned();
         state::update(cx, |s| {
-            s.projects.insert(key, state::ProjectState { files, sessions, subagents_open, collapsed_lines, session_filter, canvas, browser });
+            s.projects.insert(
+                key,
+                state::ProjectState { files, sessions, subagents_open, collapsed_lines, pinned_lines, session_filter, canvas, browser },
+            );
         });
     }
 
@@ -1061,6 +1110,13 @@ impl ProjectView {
 
     pub fn set_usage(&mut self, events: &[UsageEvent], cx: &mut Context<Self>) {
         self.activity = activity_for(&self.root, events);
+        self.today_by_agent = today_usage_by_agent(events);
+        for tab in &self.tabs {
+            if let TabKind::Chat { view, harness } = &tab.kind {
+                let stats = harness.agent().and_then(|a| self.today_by_agent.get(&a).copied());
+                view.update(cx, |v, _| v.today_usage = stats);
+            }
+        }
         cx.notify();
     }
 
@@ -1446,6 +1502,10 @@ impl ProjectView {
         self._subs.push(obs);
         self.right_terminals.push(RightTerminal { id, view });
         self.active_right_terminal = Some(self.right_terminals.len() - 1);
+        self.right_terminals_collapsed = false;
+        if self.right_expanded == Some(RightExpanded::Map) {
+            self.right_expanded = None;
+        }
         cx.notify();
     }
 
@@ -1456,6 +1516,10 @@ impl ProjectView {
         self.right_terminals.remove(index);
         if self.right_terminals.is_empty() {
             self.active_right_terminal = None;
+            self.right_terminals_collapsed = false;
+            if self.right_expanded == Some(RightExpanded::Terminals) {
+                self.right_expanded = None;
+            }
         } else {
             self.active_right_terminal = Some(index.min(self.right_terminals.len() - 1));
         }
@@ -1649,8 +1713,10 @@ impl ProjectView {
             background: opts.background,
         };
         let view = cx.new(|cx| ChatView::new(launch, window, cx));
+        let today_stats = harness.agent().and_then(|a| self.today_by_agent.get(&a).copied());
         view.update(cx, |v, _| {
             v.uid = uid.clone();
+            v.today_usage = today_stats;
             if let Some(title) = opts.title.clone().filter(|t| !t.is_empty()) {
                 v.title = Some(title);
             }
@@ -1832,15 +1898,21 @@ impl ProjectView {
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = Some(index);
         let seen_id = self.tabs.get(index).filter(|t| is_session(&t.kind)).map(|t| t.id);
-        let focus_handle = match self.tabs.get(index).map(|t| &t.kind) {
+        let terminal_focus = match self.tabs.get(index).map(|t| &t.kind) {
             Some(TabKind::Terminal { view, .. }) => Some(view.read(cx).focus_handle(cx)),
+            _ => None,
+        };
+        let chat_view = match self.tabs.get(index).map(|t| &t.kind) {
+            Some(TabKind::Chat { view, .. }) => Some(view.clone()),
             _ => None,
         };
         if let Some(id) = seen_id {
             self.mark_session_seen(id, cx);
         }
-        if let Some(handle) = focus_handle {
+        if let Some(handle) = terminal_focus {
             window.focus(&handle, cx);
+        } else if let Some(view) = chat_view {
+            view.update(cx, |v, cx| v.on_activated(window, cx));
         }
         cx.notify();
     }
@@ -2902,6 +2974,10 @@ impl ProjectView {
 
     fn left_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
+        let archived_count = self.lines.lines.iter().filter(|l| l.archived).count();
+        let showing_archived = self.sessions_archived_view;
+        let search_open = self.session_search_open;
+        let has_query = !self.session_search.read(cx).value().trim().is_empty();
 
         v_flex()
             .size_full()
@@ -2916,11 +2992,67 @@ impl ProjectView {
                     .child(
                         h_flex()
                             .pl_2()
-                            .gap_1p5()
+                            .gap_1()
                             .items_center()
-                            .child(div().text_xs().text_color(style::faint()).child("SESSIONS"))
-                            .child(self.session_filter_button(cx))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(style::faint())
+                                    .child(if showing_archived { "ARCHIVED" } else { "SESSIONS" }),
+                            )
+                            .when(!showing_archived, |d| d.child(self.session_filter_button(cx)))
                             .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("session-search-btn")
+                                    .p_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .when(search_open || has_query, |d| d.bg(style::panel_hover()))
+                                    .hover(|d| d.bg(style::panel_hover()))
+                                    .tooltip(|window, cx| Tooltip::new("Search sessions").build(window, cx))
+                                    .child(icons::ui("search", px(13.), if search_open || has_query { style::accent() } else { style::muted() }))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.session_search_open = !this.session_search_open;
+                                        if this.session_search_open {
+                                            this.session_search.update(cx, |s, cx| s.focus(window, cx));
+                                        } else {
+                                            this.session_search.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("sessions-archived-btn")
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py_1()
+                                    .items_center()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .when(showing_archived, |d| d.bg(style::panel_hover()))
+                                    .hover(|d| d.bg(style::panel_hover()))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(if showing_archived { "Back to active sessions" } else { "View archived sessions" }).build(window, cx)
+                                    })
+                                    .child(icons::ui("archive", px(13.), if showing_archived { style::accent() } else { style::muted() }))
+                                    .when(archived_count > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if showing_archived { style::accent() } else { style::faint() })
+                                                .child(archived_count.to_string()),
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sessions_archived_view = !this.sessions_archived_view;
+                                        this.new_session_menu = false;
+                                        this.new_session_line = None;
+                                        this.session_filter_menu = false;
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 div()
                                     .id("new-session-btn")
@@ -2943,6 +3075,37 @@ impl ProjectView {
                                     }),
                             ),
                     )
+                    .when(search_open, |d| {
+                        d.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key == "escape" {
+                                        cx.stop_propagation();
+                                        this.session_search_open = false;
+                                        this.session_search.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(div().flex_1().min_w_0().child(Input::new(&self.session_search)))
+                                .child(
+                                    div()
+                                        .id("session-search-clear")
+                                        .flex_none()
+                                        .p_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(style::panel_hover()))
+                                        .child(icons::ui("x", px(12.), style::muted()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.session_search_open = false;
+                                            this.session_search.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
             )
             .child(
                 v_flex()
@@ -2952,12 +3115,17 @@ impl ProjectView {
                     .pt_1()
                     .pb_3()
                     .gap_1()
-                    .when(!self.tabs.iter().any(|t| matches!(t.kind, TabKind::Terminal { .. } | TabKind::Chat { .. })), |d| {
-                        d.child(div().px_2().text_xs().text_color(style::faint()).child("No open sessions"))
-                    })
+                    .when(
+                        !showing_archived && !self.tabs.iter().any(|t| matches!(t.kind, TabKind::Terminal { .. } | TabKind::Chat { .. })),
+                        |d| d.child(div().px_2().text_xs().text_color(style::faint()).child("No open sessions")),
+                    )
                     .child(
                         div().id("open-sessions").flex_1().overflow_y_scroll().child(
-                            v_flex().gap_1().children(self.grouped_sessions(now, cx)),
+                            v_flex().gap_1().children(if showing_archived {
+                                self.archived_sessions_list(cx)
+                            } else {
+                                self.grouped_sessions(now, cx)
+                            }),
                         ),
                     ),
             )
@@ -3561,16 +3729,39 @@ impl ProjectView {
                     SidePanel::Artifacts => self.artifacts_panel(cx).into_any_element(),
                 }))
         });
-        // The metro mini map always sits under the active section.
+        // El mini mapa puede redimensionarse con divisor, colapsarse o expandirse en todo el panel derecho.
         let mini_map = self.mini_map(cx);
-        let top_content = Some(
-            v_flex()
+        let map_height = state::get(cx).right_map_height.unwrap_or(200.).clamp(90., 520.);
+        let top_content = match (panel_content, self.mini_map_collapsed) {
+            (Some(panel), false) => div()
                 .size_full()
-                .child(div().flex_1().min_h_0().children(panel_content))
-                .child(mini_map),
-        );
+                .child(
+                    v_resizable("right-map-split")
+                        .with_state(&self.right_map_split)
+                        .child(resizable_panel().child(panel))
+                        .child(
+                            resizable_panel()
+                                .size(px(map_height))
+                                .size_range(px(90.)..px(520.))
+                                .child(mini_map),
+                        ),
+                )
+                .into_any_element(),
+            (Some(panel), true) => v_flex()
+                .size_full()
+                .child(div().flex_1().min_h_0().child(panel))
+                .child(mini_map)
+                .into_any_element(),
+            (None, false) => div().size_full().child(mini_map).into_any_element(),
+            (None, true) => v_flex()
+                .size_full()
+                .justify_between()
+                .child(div().p_3().text_xs().text_color(style::faint()).child("Click an icon above to open a section."))
+                .child(mini_map)
+                .into_any_element(),
+        };
 
-        let has_terms = !self.right_terminals.is_empty();
+        let show_terms = !self.right_terminals.is_empty() && !self.right_terminals_collapsed;
         let bottom_height = state::get(cx).right_bottom_height.unwrap_or(240.).clamp(120., 600.);
 
         v_flex()
@@ -3579,11 +3770,13 @@ impl ProjectView {
             .border_color(style::border())
             .bg(style::panel())
             .child(top_toolbar)
-            .child(div().flex_1().min_h_0().map(|d| match (top_content, has_terms) {
-                (Some(top), true) => d.child(
+            .child(div().flex_1().min_h_0().map(|d| match self.right_expanded {
+                Some(RightExpanded::Map) => d.child(self.mini_map(cx)),
+                Some(RightExpanded::Terminals) if !self.right_terminals.is_empty() => d.child(self.right_terminal_zone(cx)),
+                _ if show_terms => d.child(
                     v_resizable("right-split")
                         .with_state(&self.right_split)
-                        .child(resizable_panel().child(top))
+                        .child(resizable_panel().child(top_content))
                         .child(
                             resizable_panel()
                                 .size(px(bottom_height))
@@ -3591,20 +3784,16 @@ impl ProjectView {
                                 .child(self.right_terminal_zone(cx)),
                         ),
                 ),
-                (Some(top), false) => d.child(v_flex().size_full().child(div().flex_1().min_h_0().child(top)).child(self.right_terminal_bar(cx))),
-                (None, true) => d.child(self.right_terminal_zone(cx)),
-                (None, false) => d.child(
-                    v_flex()
-                        .size_full()
-                        .justify_between()
-                        .child(div().p_3().text_xs().text_color(style::faint()).child("Click an icon above to open a section."))
-                        .child(self.right_terminal_bar(cx)),
-                ),
+                _ => d.child(v_flex().size_full().child(div().flex_1().min_h_0().child(top_content)).child(self.right_terminal_bar(cx))),
             }))
     }
 
     fn right_terminal_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty = self.right_terminals.is_empty();
+        let collapsed = self.right_terminals_collapsed;
+        let expanded = self.right_expanded == Some(RightExpanded::Terminals);
         h_flex()
+            .id("right-term-bar")
             .h(px(32.))
             .flex_none()
             .px_2()
@@ -3613,6 +3802,41 @@ impl ProjectView {
             .border_t_1()
             .border_color(style::border())
             .bg(style::panel())
+            .cursor_pointer()
+            .when(empty || collapsed, |d| d.hover(|d| d.bg(style::panel_hover())))
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.right_terminals.is_empty() {
+                    this.open_right_terminal(window, cx);
+                } else if this.right_terminals_collapsed {
+                    this.right_terminals_collapsed = false;
+                    if let Some(rt) = this.active_right_terminal.and_then(|i| this.right_terminals.get(i)) {
+                        let h = rt.view.read(cx).focus_handle(cx);
+                        window.focus(&h, cx);
+                    }
+                    cx.notify();
+                }
+            }))
+            .when(!empty, |d| {
+                d.child(
+                    div()
+                        .id("right-term-toggle")
+                        .flex_none()
+                        .p_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(style::panel_hover()))
+                        .tooltip(move |window, cx| Tooltip::new(if collapsed { "Show terminals" } else { "Collapse terminals" }).build(window, cx))
+                        .child(icons::ui(if collapsed { "chevron-right" } else { "chevron-down" }, px(12.), style::muted()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.right_terminals_collapsed = !this.right_terminals_collapsed;
+                            if this.right_terminals_collapsed && this.right_expanded == Some(RightExpanded::Terminals) {
+                                this.right_expanded = None;
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
             .child(icons::ui("terminal", px(13.), style::muted()))
             .child(
                 h_flex()
@@ -3621,7 +3845,7 @@ impl ProjectView {
                     .min_w_0()
                     .gap_1()
                     .overflow_x_scroll()
-                    .when(self.right_terminals.is_empty(), |d| {
+                    .when(empty, |d| {
                         d.child(div().text_xs().text_color(style::muted()).child("Terminals"))
                     })
                     .children(self.right_terminals.iter().enumerate().map(|(i, rt)| {
@@ -3651,6 +3875,8 @@ impl ProjectView {
                                     })),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.right_terminals_collapsed = false;
                                 this.active_right_terminal = Some(i);
                                 if let Some(rt) = this.right_terminals.get(i) {
                                     let h = rt.view.read(cx).focus_handle(cx);
@@ -3660,6 +3886,31 @@ impl ProjectView {
                             }))
                     })),
             )
+            .when(!empty, |d| {
+                d.child(
+                    div()
+                        .id("right-term-expand")
+                        .flex_none()
+                        .p_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(style::panel_hover()))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(if expanded { "Restore split" } else { "Expand terminals" }).build(window, cx)
+                        })
+                        .child(icons::ui(if expanded { "arrow-down" } else { "arrow-up" }, px(12.), style::muted()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.right_terminals_collapsed = false;
+                            this.right_expanded = if this.right_expanded == Some(RightExpanded::Terminals) {
+                                None
+                            } else {
+                                Some(RightExpanded::Terminals)
+                            };
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 div()
                     .id("right-term-new")
@@ -3670,7 +3921,10 @@ impl ProjectView {
                     .hover(|d| d.bg(style::panel_hover()))
                     .tooltip(|window, cx| Tooltip::new("New terminal in side panel").build(window, cx))
                     .child(icons::ui("plus", px(13.), style::muted()))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_right_terminal(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_right_terminal(window, cx);
+                    })),
             )
     }
 
@@ -3709,6 +3963,16 @@ impl ProjectView {
                 )
             })
             .when_some(latest, |d, row| {
+                // Muestra los logos de todos los agentes con actividad en este proyecto (hasta 4).
+                let mut project_agents: Vec<Agent> = Vec::new();
+                for a in &self.activity {
+                    if !project_agents.contains(&a.agent) {
+                        project_agents.push(a.agent);
+                        if project_agents.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
                 let summary = format!(
                     "{} · {} resp · {} tok · {}",
                     style::model_name(&row.model),
@@ -3727,7 +3991,7 @@ impl ProjectView {
                         .when(self.activity_open, |d| d.bg(style::panel_hover()).text_color(style::text()))
                         .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
                         .tooltip(|window, cx| Tooltip::new("Click to view project agent activity").build(window, cx))
-                        .child(icons::logo(icons::agent(row.agent), px(13.)))
+                        .children(project_agents.into_iter().map(|a| icons::logo(icons::agent(a), px(13.))))
                         .child(summary)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.activity_open = !this.activity_open;
@@ -3753,7 +4017,8 @@ impl ProjectView {
                 let reset = al
                     .primary
                     .as_ref()
-                    .and_then(|p| p.resets_at)
+                    .or(al.secondary.as_ref())
+                    .and_then(|w| w.resets_at)
                     .and_then(|ts| kuaky_usage::limits::format_reset(ts, now, &tz));
                 if let Some(r) = &reset {
                     parts.push(format!("resets {r}"));
@@ -3787,6 +4052,38 @@ impl ProjectView {
                     .child(icons::logo(icons::agent(al.agent), px(12.)))
                     .child(format!("{short_name} {}", parts.join(" · ")))
             }))
+            .children({
+                let mut extra: Vec<(Agent, u64, u64)> = self
+                    .today_by_agent
+                    .iter()
+                    .filter(|(a, (turns, tokens))| (*turns > 0 || *tokens > 0) && !self.limits.iter().any(|l| l.agent == **a))
+                    .map(|(a, (turns, tokens))| (*a, *turns, *tokens))
+                    .collect();
+                extra.sort_by_key(|(_, _, tokens)| std::cmp::Reverse(*tokens));
+                extra.into_iter().enumerate().map(|(i, (agent, turns, tokens))| {
+                    let short = match agent {
+                        Agent::Antigravity => "Agy",
+                        Agent::ClaudeCode => "Claude",
+                        Agent::GeminiCli => "Gemini",
+                        other => other.name(),
+                    };
+                    let tip: SharedString = format!(
+                        "{} — {turns} repl{} · {} tokens today",
+                        agent.name(),
+                        if turns == 1 { "y" } else { "ies" },
+                        human(tokens),
+                    )
+                    .into();
+                    h_flex()
+                        .id(("status-agent-today", i))
+                        .gap_1()
+                        .items_center()
+                        .text_color(style::muted())
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(icons::logo(icons::agent(agent), px(12.)))
+                        .child(format!("{short} {} today", human(tokens)))
+                })
+            })
             .child(div().text_color(style::faint()).child(if self.tabs.is_empty() {
                 String::new()
             } else if self.tabs.len() == 1 {
@@ -4958,6 +5255,22 @@ fn activity_for(root: &Path, events: &[UsageEvent]) -> Vec<ActivityRow> {
     let mut rows: Vec<ActivityRow> = by_session.into_values().collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.last));
     rows
+}
+
+/// Respuestas y tokens de hoy agrupados por agente (en la zona horaria local).
+fn today_usage_by_agent(events: &[UsageEvent]) -> HashMap<Agent, (u64, u64)> {
+    let tz = jiff::tz::TimeZone::system();
+    let today = jiff::Zoned::now().date();
+    let mut out: HashMap<Agent, (u64, u64)> = HashMap::new();
+    for e in events {
+        if e.ts.to_zoned(tz.clone()).date() != today {
+            continue;
+        }
+        let entry = out.entry(e.agent).or_default();
+        entry.0 += 1;
+        entry.1 += e.input_total() + e.output;
+    }
+    out
 }
 
 /// Fold/unfold button for the left sidebar.

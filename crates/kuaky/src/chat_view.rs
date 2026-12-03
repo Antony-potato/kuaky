@@ -271,6 +271,8 @@ pub struct ChatView {
     usage: Option<(u64, u64, Option<f64>)>,
     /// Límites del plan (5 h, semana, Fable): lo último que llegó o se leyó de disco.
     limits: Option<AgentLimits>,
+    /// Uso acumulado de hoy para este agente: (respuestas, tokens).
+    pub today_usage: Option<(u64, u64)>,
     /// Panel de uso abierto (se abre al pulsar el anillo de contexto).
     usage_open: bool,
     /// Panel cerrado al pulsar fuera (para que pulsar el anillo no lo reabra).
@@ -289,10 +291,13 @@ pub struct ChatView {
     /// Seguir el final mientras llega texto. Lo apaga subir con la rueda;
     /// lo enciende volver al final, "Jump to latest" o mandar un mensaje.
     stick_bottom: bool,
+    /// Cuadros extra para re-aplicar `scroll_to_bottom` tras el primer layout o al cambiar de pestaña.
+    settle_frames: u8,
     /// Reconexiones recientes (para no reintentar en bucle).
     reconnects: Vec<Instant>,
-    /// Posición del scroll la última vez que llegaron eventos.
+    /// Posición y alto máximo del scroll la última vez que se revisó.
     last_offset: Pixels,
+    last_max_offset: Pixels,
     /// Proceso del agente cerrado por inactividad: se vuelve a abrir solo al
     /// mandar el próximo mensaje (cada agente ocupa 50–250 MB).
     asleep: bool,
@@ -364,6 +369,7 @@ impl ChatView {
             attachments: Vec::new(),
             usage: None,
             limits: None,
+            today_usage: None,
             usage_open: false,
             usage_closed: None,
             last_event: Instant::now(),
@@ -377,8 +383,10 @@ impl ChatView {
             input,
             scroll: ScrollHandle::new(),
             stick_bottom: true,
+            settle_frames: 2,
             reconnects: Vec::new(),
             last_offset: px(0.),
+            last_max_offset: px(0.),
             asleep: false,
             conn: 0,
             focus: cx.focus_handle(),
@@ -598,6 +606,7 @@ impl ChatView {
                             this.on_event(ev, cx);
                         }
                         if this.stick_bottom {
+                            this.settle_frames = this.settle_frames.max(2);
                             this.scroll.scroll_to_bottom();
                         }
                         cx.notify();
@@ -639,18 +648,38 @@ impl ChatView {
         .detach();
     }
 
+    /// Al activar esta pestaña: enfoca la entrada y asegura llegar al último mensaje si sigue el final.
+    pub fn on_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+        if self.stick_bottom {
+            self.stick_to_bottom();
+            cx.notify();
+        }
+    }
+
+    fn stick_to_bottom(&mut self) {
+        self.stick_bottom = true;
+        self.settle_frames = 2;
+        self.scroll.scroll_to_bottom();
+        self.last_offset = self.scroll.offset().y;
+    }
+
     /// Arrastrar la barra de scroll no manda eventos de rueda: si el chat subió
-    /// desde la última vez (seguir el final solo lo baja), fuiste tú.
+    /// desde la última vez sin que cambiara el alto total, fuiste tú.
     /// Llegar abajo del todo vuelve a seguir el final.
     fn check_manual_scroll(&mut self) {
         let offset = self.scroll.offset().y;
         let max = self.scroll.max_offset().y;
-        if self.stick_bottom && offset > self.last_offset + px(2.) && max + offset > px(8.) {
+        let height_changed = (max - self.last_max_offset).abs() > px(1.);
+        if self.stick_bottom && height_changed {
+            self.settle_frames = self.settle_frames.max(2);
+        } else if self.stick_bottom && offset > self.last_offset + px(2.) && max + offset > px(8.) {
             self.stick_bottom = false;
         } else if !self.stick_bottom && max + offset <= px(2.) && offset < self.last_offset - px(2.) {
             self.stick_bottom = true;
         }
         self.last_offset = offset;
+        self.last_max_offset = max;
     }
 
     fn at_bottom(&self) -> bool {
@@ -1127,8 +1156,7 @@ impl ChatView {
         }
         cx.emit(ChatEvent::Prompt(text));
         self.status = ChatStatus::Running;
-        self.stick_bottom = true;
-        self.scroll.scroll_to_bottom();
+        self.stick_to_bottom();
         cx.emit(ChatEvent::Status);
         cx.notify();
     }
@@ -2466,10 +2494,15 @@ impl ChatView {
     /// Límites que trajo una respuesta. Se guardan en disco para el inicio, la barra
     /// de estado y los demás chats (son de la cuenta, no de esta sesión).
     fn keep_limits(&mut self, limits: AgentLimits, cx: &mut Context<Self>) {
-        self.limits = Some(limits.clone());
+        let now = jiff::Timestamp::now();
+        let merged = match &self.limits {
+            Some(prev) => limits.merge_with(prev, now),
+            None => limits,
+        };
+        self.limits = Some(merged.clone());
         cx.background_executor()
             .spawn(async move {
-                if let Err(err) = kuaky_usage::limits::save_claude_limits(&limits) {
+                if let Err(err) = kuaky_usage::limits::save_claude_limits(&merged) {
                     tracing::warn!(%err, "no se pudieron guardar los límites");
                 }
             })
@@ -2582,6 +2615,9 @@ impl ChatView {
             .bg(style::panel())
             .when_some(self.context_section(cx), |d, s| d.child(s))
             .when(self.plan_agent().is_some(), |d| d.child(div().h(px(1.)).bg(style::border())).child(self.limits_section()))
+            .when(self.plan_agent().is_none(), |d| {
+                d.child(div().h(px(1.)).bg(style::border())).child(self.today_usage_section())
+            })
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.usage_open = false;
                 this.usage_closed = Some(Instant::now());
@@ -2660,6 +2696,42 @@ impl ChatView {
             )
     }
 
+    /// Uso acumulado de hoy para agentes cuya CLI no expone cuotas de plan (p. ej. Antigravity).
+    fn today_usage_section(&self) -> Div {
+        v_flex()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .items_center()
+                    .child(eyebrow(format!("TODAY · {}", self.launch.label.to_uppercase()))),
+            )
+            .map(|d| match self.today_usage {
+                Some((turns, tokens)) if turns > 0 || tokens > 0 => d
+                    .child(
+                        h_flex()
+                            .text_xs()
+                            .text_color(style::text())
+                            .child(format!("{turns} repl{}", if turns == 1 { "y" } else { "ies" }))
+                            .child(div().flex_1())
+                            .child(div().text_color(style::muted()).child(format!("{} tokens", human(tokens)))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(style::faint())
+                            .whitespace_normal()
+                            .child(format!("{} does not expose plan quota limits to local tools.", self.launch.label)),
+                    ),
+                _ => d.child(
+                    div()
+                        .text_xs()
+                        .text_color(style::faint())
+                        .whitespace_normal()
+                        .child(format!("{} does not expose plan quota limits; local activity appears here once recorded.", self.launch.label)),
+                ),
+            })
+    }
+
     /// Ventanas del plan (5 h, semana, Fable) con cuándo se reinician.
     fn limits_section(&self) -> Div {
         let now = jiff::Timestamp::now();
@@ -2714,8 +2786,8 @@ fn limit_row(w: &RateWindow, now: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> D
 }
 
 /// Etiqueta de sección: mono, mayúsculas y tenue (como en una etiqueta industrial).
-fn eyebrow(text: &'static str) -> Div {
-    div().text_xs().font_family(style::mono_font()).text_color(style::faint()).child(text)
+fn eyebrow(text: impl Into<SharedString>) -> Div {
+    div().text_xs().font_family(style::mono_font()).text_color(style::faint()).child(text.into())
 }
 
 /// Barra fina de 0 a 100 %.
@@ -2801,7 +2873,29 @@ fn human(n: u64) -> String {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Si la sesión cargó o recibió mensajes mientras estaba oculta (o cambió el alto en
+        // el primer layout de un chat largo), volver a pedir `scroll_to_bottom` garantiza
+        // aterrizar siempre en el último mensaje.
+        self.check_manual_scroll();
+        if self.stick_bottom {
+            self.scroll.scroll_to_bottom();
+            self.last_offset = self.scroll.offset().y;
+            if self.settle_frames > 0 && !self.shown_turns().is_empty() {
+                self.settle_frames -= 1;
+                let entity = cx.entity().downgrade();
+                window.on_next_frame(move |_, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this.stick_bottom {
+                            this.scroll.scroll_to_bottom();
+                            this.last_offset = this.scroll.offset().y;
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        }
+
         // Referencias, no copias: clonar los turnos copiaba toda la conversación
         // (textos, salidas, archivos antes/después) en cada frame.
         let refs: Vec<&Turn> = self.shown_turns();
@@ -2832,6 +2926,7 @@ impl Render for ChatView {
                     let below = max + this.scroll.offset().y + dy;
                     if max <= px(0.) || below <= px(8.) {
                         this.stick_bottom = true;
+                        this.last_offset = this.scroll.offset().y;
                     }
                 }
                 cx.notify();
@@ -2874,7 +2969,7 @@ impl Render for ChatView {
                 )
                 .into_any_element(),
             _ => {
-                let away = !turns.is_empty() && !self.at_bottom();
+                let away = !turns.is_empty() && !self.stick_bottom && !self.at_bottom();
                 let sticky_prompt = sticky.map(|(i, user)| self.sticky_prompt(i, &user, cx));
                 let running = self.status == ChatStatus::Running;
                 div()
@@ -2911,8 +3006,7 @@ impl Render for ChatView {
                                         d.child(div().absolute().top(px(-2.)).right(px(-2.)).size(px(9.)).rounded_full().bg(style::accent()))
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.stick_bottom = true;
-                                        this.scroll.scroll_to_bottom();
+                                        this.stick_to_bottom();
                                         cx.notify();
                                     })),
                             ),
