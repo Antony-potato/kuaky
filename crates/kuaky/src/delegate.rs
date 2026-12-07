@@ -266,10 +266,14 @@ impl ProjectView {
         }
     }
 
-    fn tool_read_session(&self, caller: &str, args: &Value, cx: &App) -> Result<String, String> {
+    fn tool_read_session(&mut self, caller: &str, args: &Value, cx: &mut Context<Self>) -> Result<String, String> {
         let target = arg(args, "session").ok_or("Missing `session`.")?;
         self.family_member(caller, target)?;
         let view = self.chat_view_of(target, cx).ok_or_else(|| format!("`{target}` is closed."))?;
+        // Restaurada sin cargar: su historial aún no está en memoria.
+        if view.update(cx, |v, cx| v.ensure_connected(cx)) {
+            return Ok(format!("`{target}` is loading its conversation. Read it again in a few seconds."));
+        }
         let v = view.read(cx);
         let status = status_of(v);
         let mut out = format!("{} · {status}", v.launch.label);

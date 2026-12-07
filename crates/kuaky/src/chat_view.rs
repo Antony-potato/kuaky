@@ -53,6 +53,8 @@ pub struct ChatLaunch {
     pub tools: Vec<kuaky_acp::McpServer>,
     /// Se abre sin tomar el foco (la abrió otro agente mientras escribes).
     pub background: bool,
+    /// Restaurada en segundo plano al abrir kuaky: no arranca el proceso hasta que el usuario la abre.
+    pub lazy: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -301,6 +303,8 @@ pub struct ChatView {
     /// Proceso del agente cerrado por inactividad: se vuelve a abrir solo al
     /// mandar el próximo mensaje (cada agente ocupa 50–250 MB).
     asleep: bool,
+    /// Pestaña restaurada en segundo plano que todavía no ha cargado su historial (`session/load`).
+    deferred_connect: bool,
     /// Conexión vigente: los eventos de un proceso anterior se ignoran.
     conn: u64,
     focus: FocusHandle,
@@ -341,10 +345,11 @@ impl ChatView {
         if !launch.background {
             input.update(cx, |s, cx| s.focus(window, cx));
         }
+        let lazy = launch.lazy;
         #[allow(unused_mut)]
         let mut this = Self {
             launch,
-            status: ChatStatus::Connecting,
+            status: if lazy { ChatStatus::Ready } else { ChatStatus::Connecting },
             uid: new_uid(),
             session: None,
             title: None,
@@ -388,6 +393,7 @@ impl ChatView {
             last_offset: px(0.),
             last_max_offset: px(0.),
             asleep: false,
+            deferred_connect: lazy,
             conn: 0,
             focus: cx.focus_handle(),
             _sub: sub,
@@ -397,8 +403,10 @@ impl ChatView {
             this.follow = std::env::var("KUAKY_DEMO_FOLLOW").is_ok();
             this.usage_open = std::env::var("KUAKY_DEMO_USAGE").is_ok();
         }
-        this.connect(cx);
-        this.load_files(cx);
+        if !lazy {
+            this.connect(cx);
+            this.load_files(cx);
+        }
         this.watch_idle(cx);
         this
     }
@@ -432,6 +440,39 @@ impl ChatView {
         // El `Exited` que manda el proceso al morir es de una conexión vieja.
         self.conn += 1;
         self.client = None;
+        cx.notify();
+    }
+
+    /// Conecta por primera vez una pestaña restaurada en segundo plano (carga el historial).
+    /// Devuelve si apenas empezó a conectar.
+    pub fn ensure_connected(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.deferred_connect {
+            return false;
+        }
+        self.deferred_connect = false;
+        self.status = ChatStatus::Connecting;
+        cx.emit(ChatEvent::Status);
+        self.connect(cx);
+        if self.files.is_none() {
+            self.load_files(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Reintenta iniciar/cargar el agente tras un error (p. ej. timeout de `session/load`).
+    fn retry_connect(&mut self, cx: &mut Context<Self>) {
+        if self.status == ChatStatus::Connecting {
+            return;
+        }
+        self.deferred_connect = false;
+        self.client = None;
+        self.status = ChatStatus::Connecting;
+        cx.emit(ChatEvent::Status);
+        self.connect_with(false, cx);
+        if self.files.is_none() {
+            self.load_files(cx);
+        }
         cx.notify();
     }
 
@@ -495,9 +536,11 @@ impl ChatView {
         };
         prefs.sort_by_key(|(id, _)| (id != "model", id.clone()));
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
+            // `Client::spawn` y `load_session` bloquean esperando al proceso externo (hasta 120 s):
+            // correrlos en un hilo propio evita saturar el pool de `background_executor` de GPUI.
+            let (tx, rx) = flume::bounded(1);
+            let spawn_res = std::thread::Builder::new().name("acp-connect".into()).spawn(move || {
+                let res = (|| {
                     let env = vec![("PATH".to_string(), kuaky_git::login_path().to_string_lossy().into_owned())];
                     let client = Arc::new(Client::spawn(&launch.program, &launch.args, &launch.cwd, &env)?);
                     client.set_mcp_servers(launch.tools.clone());
@@ -526,8 +569,16 @@ impl ChatView {
                         }
                     }
                     anyhow::Ok((client, info, resumed))
-                })
-                .await;
+                })();
+                let _ = tx.send(res);
+            });
+            let result = match spawn_res {
+                Ok(_) => match rx.recv_async().await {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow::anyhow!("connection thread ended unexpectedly")),
+                },
+                Err(err) => Err(anyhow::anyhow!("could not start connection thread: {err}")),
+            };
             let (client, info, resumed) = match result {
                 Ok(ok) => ok,
                 Err(err) => {
@@ -648,9 +699,10 @@ impl ChatView {
         .detach();
     }
 
-    /// Al activar esta pestaña: enfoca la entrada y asegura llegar al último mensaje si sigue el final.
+    /// Al activar esta pestaña: conecta si estaba en carga perezosa, enfoca la entrada y baja al final.
     pub fn on_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |s, cx| s.focus(window, cx));
+        self.ensure_connected(cx);
         if self.stick_bottom {
             self.stick_to_bottom();
             cx.notify();
@@ -1111,7 +1163,9 @@ impl ChatView {
         let (Some(client), Some(session)) = (self.client.clone(), self.session.clone()) else {
             self.queue.insert(0, Queued { text, images });
             // Sin agente vivo: se reconecta y el mensaje sale al conectar.
-            if self.asleep {
+            if self.deferred_connect {
+                self.ensure_connected(cx);
+            } else if self.asleep {
                 self.wake(cx);
             } else if self.status == ChatStatus::Exited {
                 self.reconnect(cx);
@@ -2934,7 +2988,7 @@ impl Render for ChatView {
             .px_6()
             .pt_4()
             .when(turns.is_empty() && matches!(self.status, ChatStatus::Ready | ChatStatus::Connecting), |d| {
-                let resuming = self.status == ChatStatus::Connecting && self.launch.resume.is_some();
+                let resuming = (self.status == ChatStatus::Connecting || self.deferred_connect) && self.launch.resume.is_some();
                 d.child(
                     v_flex()
                         .pt_16()
@@ -2964,7 +3018,29 @@ impl Render for ChatView {
                         .rounded_lg()
                         .border_1()
                         .border_color(style::soft(style::bad(), 0.5))
-                        .child(div().text_sm().child(format!("Could not start {}", self.launch.label)))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_sm().child(format!("Could not start {}", self.launch.label)))
+                                .child(
+                                    h_flex()
+                                        .id("chat-retry")
+                                        .gap_1()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(style::border())
+                                        .text_xs()
+                                        .text_color(style::text())
+                                        .cursor_pointer()
+                                        .hover(|d| d.bg(style::panel_hover()))
+                                        .child(crate::icons::ui("refresh-cw", px(12.), style::muted()))
+                                        .child("Retry")
+                                        .on_click(cx.listener(|this, _, _, cx| this.retry_connect(cx))),
+                                ),
+                        )
                         .child(div().text_xs().text_color(style::muted()).whitespace_normal().child(e.clone())),
                 )
                 .into_any_element(),

@@ -61,6 +61,8 @@ struct ChatOpts {
     opened_by: Option<String>,
     /// Abrir la pestaña sin cambiar a ella ni tomar el foco.
     background: bool,
+    /// Restaurada en segundo plano: no arranca el proceso del agente hasta que el usuario la abra.
+    lazy: bool,
 }
 
 /// How to start an agent terminal.
@@ -713,9 +715,11 @@ impl ProjectView {
         if !saved.files.is_empty() || saved.canvas.is_some() || saved.browser.is_some() {
             this.active = this.tabs.len().checked_sub(1);
         }
-        for session in reopen {
+        let reopen_len = reopen.len();
+        for (i, session) in reopen.into_iter().enumerate() {
+            let background = i + 1 < reopen_len;
             this.previous.insert(0, session);
-            this.resume(0, window, cx);
+            this.resume_with(0, background, background, window, cx);
         }
         this.restoring = false;
         this.persist(cx);
@@ -850,6 +854,10 @@ impl ProjectView {
     }
 
     fn resume(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.resume_with(index, false, false, window, cx);
+    }
+
+    fn resume_with(&mut self, index: usize, background: bool, lazy: bool, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.previous.len() {
             return;
         }
@@ -866,6 +874,8 @@ impl ProjectView {
                 uid: saved.uid.clone(),
                 title: saved.custom_name.clone(),
                 cwd: Some(cwd),
+                background,
+                lazy,
                 ..Default::default()
             };
             if !self.open_chat_with(harness, opts, window, cx) {
@@ -1711,6 +1721,7 @@ impl ProjectView {
             draft: opts.draft.clone(),
             tools: delegate::mcp_server(&uid).into_iter().collect(),
             background: opts.background,
+            lazy: opts.lazy,
         };
         let view = cx.new(|cx| ChatView::new(launch, window, cx));
         let today_stats = harness.agent().and_then(|a| self.today_by_agent.get(&a).copied());
