@@ -160,6 +160,10 @@ impl ProjectView {
         let tab = &self.tabs[i];
         let doc = self.doc_label(tab, cx);
         let id = tab.id;
+        let actions = match &tab.kind {
+            TabKind::Pr(v) => v.clone().update(cx, |v, cx| v.actions(cx)),
+            _ => Vec::new(),
+        };
         let others = self.tabs.iter().filter(|t| !is_session(&t.kind)).count() - 1;
         h_flex()
             .flex_none()
@@ -191,6 +195,7 @@ impl ProjectView {
                     })),
             )
             .child(div().flex_1())
+            .children(actions)
             .child(
                 icons::button("doc-close", "x")
                     .tooltip(|window, cx| Tooltip::new(if cfg!(target_os = "macos") { "Close (⌘W)" } else { "Close (Ctrl+W)" }).build(window, cx))

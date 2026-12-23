@@ -1,12 +1,13 @@
-//! Un pull request en una pestaña: solo **Overview** (descripción y estado) y
-//! **Files changed**, con un botón: *Merge*, o *Resolve & merge* si tiene conflictos.
+//! Un pull request en una sola página: título, estado con su botón (*Merge*, o
+//! *Resolve & merge* si tiene conflictos), descripción y archivos. Los cambios de un
+//! archivo se abren debajo de él.
 
 use crate::project::Harness;
 use crate::style;
 use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use kuaky_git::{PrDetail, PullRequest, Repo};
@@ -21,19 +22,50 @@ pub enum PrEvent {
     StartSession { number: u64, harness: Harness, body: Option<String> },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Overview,
-    Files,
+/// Más filas que estas no se pintan de una vez: el archivo se desplaza por dentro.
+const MAX_ROWS: usize = 200;
+
+#[derive(Clone)]
+struct ChangedFile {
+    diff: DiffFile,
+    /// Filas que ocupa su diff.
+    rows: usize,
+}
+
+/// Archivos de un patch, con lo que mide cada uno.
+fn changed_files(patch: &str) -> anyhow::Result<Vec<ChangedFile>> {
+    let files = DiffFile::parse(patch).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let rows = patch_rows(patch);
+    Ok(files.into_iter().enumerate().map(|(i, diff)| ChangedFile { diff, rows: rows.get(i).copied().unwrap_or(MAX_ROWS) }).collect())
+}
+
+/// Filas de cada archivo del patch: sus líneas y una por cada bloque (`@@`).
+fn patch_rows(patch: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut in_hunk = false;
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            out.push(0);
+            in_hunk = false;
+        } else if let Some(rows) = out.last_mut() {
+            in_hunk |= line.starts_with("@@");
+            // «\ No newline at end of file» no es una línea del archivo.
+            *rows += usize::from(in_hunk && !line.starts_with('\\'));
+        }
+    }
+    out
 }
 
 pub struct PrView {
     pub number: u64,
     pr: PullRequest,
     detail: Option<Result<PrDetail, String>>,
-    files: Option<Result<usize, String>>,
+    files: Option<Result<Vec<ChangedFile>, String>>,
+    /// El diff del archivo abierto (uno a la vez).
     diff: Entity<DiffState>,
-    tab: Tab,
+    open_file: Option<SharedString>,
+    show_body: bool,
+    show_files: bool,
     /// Sesión que hizo o trabaja en el PR: (uid, nombre).
     session: Option<(String, String)>,
     /// Agentes disponibles para "Start session…".
@@ -63,7 +95,9 @@ impl PrView {
             detail: None,
             files: None,
             diff,
-            tab: Tab::Overview,
+            open_file: None,
+            show_body: true,
+            show_files: true,
             session,
             agents,
             session_menu: false,
@@ -112,25 +146,58 @@ impl PrView {
                     let detail = r.pr_detail(number).map_err(|e| format!("{e:#}"));
                     let patch = r
                         .pr_diff(number)
-                        .and_then(|p| DiffFile::parse(&p).map_err(|e| anyhow::anyhow!("{e}")))
+                        .and_then(|p| changed_files(&p))
                         .map_err(|e| format!("{e:#}"));
                     (detail, patch)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.detail = Some(detail);
-                this.files = Some(match patch {
-                    Ok(files) => {
-                        let n = files.len();
-                        this.diff.update(cx, |s, cx| s.set_files(files, cx));
-                        Ok(n)
-                    }
-                    Err(e) => Err(e),
-                });
+                this.files = Some(patch);
+                #[cfg(feature = "screenshot")]
+                this.demo();
+                // Al recargar sigue abierto el mismo archivo, con sus cambios nuevos.
+                if let Some(path) = this.open_file.take() {
+                    this.toggle_file(path, cx);
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Datos de ejemplo para capturas (`KUAKY_DEMO_PRS`): el repo de prueba no tiene remoto.
+    #[cfg(feature = "screenshot")]
+    fn demo(&mut self) {
+        if std::env::var("KUAKY_DEMO_PRS").is_err() {
+            return;
+        }
+        let file = |path: &str, lines: &str| {
+            let (added, removed) = (lines.matches("\n+").count(), lines.matches("\n-").count());
+            let context = lines.matches("\n ").count();
+            format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,{} +1,{} @@{lines}\n", removed + context, added + context)
+        };
+        let patch = [
+            file("src/queue.rs", "\n pub struct Queue {\n-    items: Vec<Edit>,\n+    items: VecDeque<Edit>,\n+    path: PathBuf,\n }"),
+            file("src/sync/replay.rs", "\n fn replay(queue: &mut Queue) {\n-    for edit in &queue.items {\n+    while let Some(edit) = queue.items.pop_front() {\n         send(edit);\n     }\n }"),
+            file("tests/offline.rs", "\n #[test]\n+fn edits_survive_a_reload() {}"),
+        ]
+        .concat();
+        let body = "## What happened\n\nEdits made while offline were **lost on reload**.\n\n- Every edit is written to disk before it is sent.\n- The queue drains oldest first.";
+        self.detail = Some(Ok(PrDetail { body: body.into(), state: "OPEN".into(), merge_state_status: "CLEAN".into(), ..Default::default() }));
+        self.files = Some(changed_files(&patch).map_err(|e| e.to_string()));
+        self.open_file = std::env::var("KUAKY_DEMO_PR_FILE").ok().map(Into::into);
+    }
+
+    /// Abre los cambios de un archivo debajo de él, o los cierra.
+    fn toggle_file(&mut self, path: SharedString, cx: &mut Context<Self>) {
+        let file = match &self.files {
+            Some(Ok(files)) if self.open_file.as_ref() != Some(&path) => files.iter().find(|f| *f.diff.path() == path).map(|f| f.diff.clone()),
+            _ => None,
+        };
+        self.open_file = file.is_some().then_some(path);
+        self.diff.update(cx, |s, cx| s.set_files(file, cx));
+        cx.notify();
     }
 
     fn conflicts(&self) -> bool {
@@ -177,229 +244,241 @@ pub fn merge_button(id: impl Into<ElementId>, conflicts: bool, small: bool) -> S
         .cursor_pointer()
         .font_weight(FontWeight::MEDIUM)
         .when(conflicts, |d| d.bg(style::soft(style::warn(), 0.18)).text_color(style::warn()).hover(|d| d.bg(style::soft(style::warn(), 0.28))))
-        .when(!conflicts, |d| d.bg(style::accent()).text_color(style::on_accent()).hover(|d| d.opacity(0.9)))
+        .when(!conflicts, |d| d.bg(style::text()).text_color(style::bg()).hover(|d| d.opacity(0.9)))
         .child(if conflicts { "Resolve & merge" } else { "Merge" })
 }
 
+impl PrView {
+    /// Lo que va en el encabezado de la tarjeta: su sesión (o empezar una) y GitHub.
+    pub fn actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let number = self.number;
+        let session = match self.session.clone() {
+            Some((uid, name)) => {
+                let tip: SharedString = format!("Open session: {}", crate::lines::short(&name, 60)).into();
+                crate::icons::button("pr-session", "message-square")
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(PrEvent::OpenSession(uid.clone()))))
+                    .into_any_element()
+            }
+            None => {
+                let menu_open = self.session_menu;
+                let agents = self.agents.clone();
+                let body = self.current_body();
+                crate::icons::button("pr-start-session", "message-square-plus")
+                    .relative()
+                    .when(menu_open, |d| d.bg(style::panel_hover()))
+                    .tooltip(|window, cx| Tooltip::new("Start an agent session with this PR's context").build(window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.session_menu = !this.session_menu && !this.menu_just_closed();
+                        cx.notify();
+                    }))
+                    .when(menu_open, |d| {
+                        crate::webview::cover();
+                        d.child(
+                            deferred(
+                                div().absolute().top_full().right_0().mt_1().child(
+                                    v_flex()
+                                        .id("pr-view-agent-menu")
+                                        .occlude()
+                                        .w(px(200.))
+                                        .p_1()
+                                        .rounded_lg()
+                                        .border_1()
+                                        .border_color(style::border())
+                                        .bg(style::panel())
+                                        .shadow_lg()
+                                        .text_color(style::text())
+                                        .when(agents.is_empty(), |d| {
+                                            d.child(div().px_2().py_1().text_xs().text_color(style::faint()).child("No agents found"))
+                                        })
+                                        .children(agents.into_iter().map(|h| {
+                                            let body = body.clone();
+                                            h_flex()
+                                                .id(SharedString::from(format!("pr-view-launch-{}", h.key())))
+                                                .gap_2()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_md()
+                                                .text_sm()
+                                                .cursor_pointer()
+                                                .hover(|d| d.bg(style::panel_hover()))
+                                                .child(crate::project::harness_badge(h))
+                                                .child(div().flex_1().min_w_0().truncate().child(h.label()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.session_menu = false;
+                                                    cx.emit(PrEvent::StartSession { number, harness: h, body: body.clone() });
+                                                    cx.notify();
+                                                }))
+                                        }))
+                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                            if this.session_menu {
+                                                this.session_menu = false;
+                                                this.session_menu_closed = Some(Instant::now());
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                            )
+                            .with_priority(1),
+                        )
+                    })
+                    .into_any_element()
+            }
+        };
+        let url = self.pr.url.clone();
+        let github = crate::icons::button("pr-open-github", "external-link")
+            .tooltip(|window, cx| Tooltip::new("Open on GitHub").build(window, cx))
+            .on_click(move |_, _, cx| cx.open_url(&url))
+            .into_any_element();
+        vec![session, github]
+    }
+
+    fn file_row(&self, file: &ChangedFile, row_height: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let path = file.diff.path().clone();
+        let open = self.open_file.as_ref() == Some(&path);
+        let (folder, name) = path.rsplit_once('/').map_or(("", path.as_ref()), |(f, n)| (f, n));
+        let (added, removed) = (file.diff.additions(), file.diff.deletions());
+        let tip = path.clone();
+        let row = h_flex()
+            .id(SharedString::from(format!("pr-file-{path}")))
+            .h(px(28.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .rounded_md()
+            .cursor_pointer()
+            .when(open, |d| d.bg(style::panel_hover()))
+            .hover(|d| d.bg(style::panel_hover()))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(crate::icons::ui(if open { "chevron-down" } else { "chevron-right" }, px(12.), style::faint()))
+            .child(div().flex_none().max_w(relative(0.7)).truncate().child(name.to_string()))
+            .child(div().flex_1().min_w_0().truncate().text_color(style::faint()).child(folder.to_string()))
+            .when(added > 0, |d| d.child(div().flex_none().text_color(style::good()).child(format!("+{added}"))))
+            .when(removed > 0, |d| d.child(div().flex_none().text_color(style::bad()).child(format!("−{removed}"))))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_file(path.clone(), cx)));
+        if !open {
+            return row.into_any_element();
+        }
+        let changes = if file.diff.is_binary() || file.rows == 0 {
+            div().px_2().py_1().text_xs().text_color(style::muted()).child("Nothing to show for this file.").into_any_element()
+        } else {
+            div()
+                .h(row_height * file.rows.min(MAX_ROWS) as f32 + px(12.))
+                .rounded_md()
+                .overflow_hidden()
+                .child(Diff::new(&self.diff).header_visible(false).size_full())
+                .into_any_element()
+        };
+        v_flex().child(row).child(div().my_1().child(changes)).into_any_element()
+    }
+}
+
+/// Título de una parte de la página, que se pliega con un clic.
+fn part(id: &'static str, title: &'static str, note: String, open: bool) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .gap_1p5()
+        .items_center()
+        .cursor_pointer()
+        .text_size(px(13.))
+        .child(div().font_weight(FontWeight::MEDIUM).child(title))
+        .child(div().text_color(style::faint()).child(note))
+        .child(crate::icons::ui(if open { "chevron-down" } else { "chevron-right" }, px(12.), style::faint()))
+}
+
 impl Render for PrView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let number = self.number;
         let conflicts = self.conflicts();
         let (status, status_color) = self.status();
         let merged = matches!(&self.detail, Some(Ok(d)) if d.state == "MERGED");
-        let files_label = match &self.files {
-            Some(Ok(n)) => format!("Files changed {n}"),
-            _ => "Files changed".into(),
-        };
-        let tab = |id: &'static str, label: String, which: Tab, cx: &mut Context<Self>| {
-            let selected = self.tab == which;
-            div()
-                .id(id)
-                .px_3()
-                .py_2()
-                .text_sm()
-                .cursor_pointer()
-                .border_b_2()
-                .border_color(if selected { style::accent().into() } else { style::transparent() })
-                .text_color(if selected { style::text() } else { style::muted() })
-                .hover(|d| d.text_color(style::text()))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.tab = which;
-                    cx.notify();
-                }))
-        };
-        let header = v_flex()
-            .px_5()
-            .pt_4()
+        // La misma cuenta que hace el componente `Diff` para sus filas.
+        let row_height = window.rem_size() * (f32::from(cx.theme().mono_font_size) / 16.) * 1.6;
+        let line = || div().flex_none().my_3().h(px(1.)).bg(style::soft(style::border(), 0.7));
+        let message = |text: String, color: Rgba| div().pt_2().text_size(px(13.)).text_color(color).whitespace_normal().child(text).into_any_element();
+
+        let status_row = h_flex()
             .gap_2()
-            .border_b_1()
-            .border_color(style::border())
+            .items_center()
+            .text_size(px(13.))
+            .child(div().flex_none().size(px(8.)).rounded_full().bg(status_color))
+            .child(div().flex_1().min_w_0().child(status))
+            .when_some(self.busy.clone(), |d, b| d.child(div().flex_none().text_color(style::muted()).child(b)))
+            .when(self.busy.is_none() && !merged && !self.pr.is_draft, |d| {
+                d.child(merge_button("pr-view-merge", conflicts, false).on_click(cx.listener(move |this, _, _, cx| {
+                    this.error = None;
+                    cx.emit(if conflicts { PrEvent::ResolveAndMerge(number) } else { PrEvent::Merge(number) });
+                })))
+            });
+        let body = self.show_body.then(|| match &self.detail {
+            None => message("Loading…".into(), style::muted()),
+            Some(Err(e)) => message(e.clone(), style::bad()),
+            Some(Ok(d)) if d.body.trim().is_empty() => message("No description.".into(), style::muted()),
+            Some(Ok(d)) => div().pt_2().text_sm().child(TextView::markdown("pr-body", d.body.clone())).into_any_element(),
+        });
+        let count = match &self.files {
+            Some(Ok(files)) => files.len().to_string(),
+            _ => String::new(),
+        };
+        let files = self.show_files.then(|| match self.files.clone() {
+            None => message("Loading…".into(), style::muted()),
+            Some(Err(e)) => message(e, style::bad()),
+            Some(Ok(files)) => v_flex()
+                .pt_1p5()
+                .mx(px(-8.))
+                .text_size(px(12.5))
+                .children(files.iter().map(|f| self.file_row(f, row_height, cx)))
+                .into_any_element(),
+        });
+        v_flex()
+            .id("pr-page")
+            .w_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_4()
+            .pt_1()
+            .pb_3()
+            .child(div().flex_none().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(self.pr.title.clone()))
             .child(
                 h_flex()
+                    .flex_none()
+                    .pt_1()
                     .gap_2()
-                    .items_start()
-                    .child(div().flex_1().min_w_0().text_lg().font_weight(FontWeight::SEMIBOLD).whitespace_normal().child(self.pr.title.clone()))
-                    .child(div().text_lg().text_color(style::faint()).child(format!("#{number}"))),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
                     .items_center()
                     .text_xs()
                     .text_color(style::muted())
-                    .child(self.pr.author.login.clone())
-                    .child(
-                        div()
-                            .px_1p5()
-                            .rounded_sm()
-                            .bg(style::panel())
-                            .font_family(style::mono_font())
-                            .child(format!("{} → {}", self.pr.head_ref_name, self.pr.base_ref_name)),
-                    )
-                    .child(div().text_color(style::good()).child(format!("+{}", self.pr.additions)))
-                    .child(div().text_color(style::bad()).child(format!("−{}", self.pr.deletions)))
-                    .map(|d| match self.session.clone() {
-                        Some((uid, name)) => {
-                            let tip: SharedString = format!("Open session: {}", crate::lines::short(&name, 60)).into();
-                            d.child(
-                                h_flex()
-                                    .id("pr-session")
-                                    .gap_1()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(style::border())
-                                    .bg(style::panel())
-                                    .text_color(style::text())
-                                    .hover(|d| d.bg(style::panel_hover()))
-                                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                                    .child(crate::icons::ui("message-square", px(11.), style::accent()))
-                                    .child("Open session")
-                                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(PrEvent::OpenSession(uid.clone())))),
-                            )
-                        }
-                        None => {
-                            let menu_open = self.session_menu;
-                            let agents = self.agents.clone();
-                            let body = self.current_body();
-                            d.child(
-                                h_flex()
-                                    .id("pr-start-session")
-                                    .relative()
-                                    .gap_1()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(style::border())
-                                    .when(menu_open, |d| d.bg(style::panel_hover()).text_color(style::text()))
-                                    .when(!menu_open, |d| d.bg(style::panel()).text_color(style::muted()))
-                                    .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-                                    .tooltip(|window, cx| Tooltip::new("Start an agent session with this PR's context").build(window, cx))
-                                    .child(crate::icons::ui("plus", px(11.), style::muted()))
-                                    .child("Start session…")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.session_menu = !this.session_menu && !this.menu_just_closed();
-                                        cx.notify();
-                                    }))
-                                    .when(menu_open, |d| {
-                                        crate::webview::cover();
-                                        d.child(
-                                            deferred(
-                                                div().absolute().top_full().left_0().mt_1().child(
-                                                    v_flex()
-                                                        .id("pr-view-agent-menu")
-                                                        .occlude()
-                                                        .w(px(200.))
-                                                        .p_1()
-                                                        .rounded_lg()
-                                                        .border_1()
-                                                        .border_color(style::border())
-                                                        .bg(style::panel())
-                                                        .shadow_lg()
-                                                        .text_color(style::text())
-                                                        .when(agents.is_empty(), |d| {
-                                                            d.child(div().px_2().py_1().text_xs().text_color(style::faint()).child("No agents found"))
-                                                        })
-                                                        .children(agents.into_iter().map(|h| {
-                                                            let body = body.clone();
-                                                            h_flex()
-                                                                .id(SharedString::from(format!("pr-view-launch-{}", h.key())))
-                                                                .gap_2()
-                                                                .px_2()
-                                                                .py_1()
-                                                                .rounded_md()
-                                                                .text_sm()
-                                                                .cursor_pointer()
-                                                                .hover(|d| d.bg(style::panel_hover()))
-                                                                .child(crate::project::harness_badge(h))
-                                                                .child(div().flex_1().min_w_0().truncate().child(h.label()))
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.session_menu = false;
-                                                                    cx.emit(PrEvent::StartSession { number, harness: h, body: body.clone() });
-                                                                    cx.notify();
-                                                                }))
-                                                        }))
-                                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                                            if this.session_menu {
-                                                                this.session_menu = false;
-                                                                this.session_menu_closed = Some(Instant::now());
-                                                                cx.notify();
-                                                            }
-                                                        })),
-                                                ),
-                                            )
-                                            .with_priority(1),
-                                        )
-                                    }),
-                            )
-                        }
-                    })
-                    .child(
-                        div()
-                            .id("pr-open-github")
-                            .cursor_pointer()
-                            .hover(|d| d.text_color(style::text()))
-                            .child("GitHub ↗")
-                            .on_click({
-                                let url = self.pr.url.clone();
-                                move |_, _, cx| cx.open_url(&url)
-                            }),
-                    ),
+                    .child(div().flex_none().child(self.pr.author.login.clone()))
+                    .child(div().min_w_0().truncate().font_family(style::mono_font()).child(format!("{} → {}", self.pr.head_ref_name, self.pr.base_ref_name)))
+                    .child(div().flex_none().text_color(style::good()).child(format!("+{}", self.pr.additions)))
+                    .child(div().flex_none().text_color(style::bad()).child(format!("−{}", self.pr.deletions))),
             )
-            .child(
-                h_flex()
-                    .mt_1()
-                    .px_3()
-                    .py_2()
-                    .gap_3()
-                    .items_center()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(style::border())
-                    .bg(style::panel())
-                    .child(div().size(px(8.)).rounded_full().bg(status_color))
-                    .child(div().flex_1().text_sm().child(status))
-                    .when_some(self.error.clone(), |d, e| d.child(div().text_xs().text_color(style::bad()).max_w(px(360.)).truncate().child(e)))
-                    .when_some(self.busy.clone(), |d, b| d.child(div().text_xs().text_color(style::accent()).child(b)))
-                    .when(self.busy.is_none() && !merged && !self.pr.is_draft, |d| {
-                        d.child(merge_button("pr-view-merge", conflicts, false).on_click(cx.listener(move |this, _, _, cx| {
-                            this.error = None;
-                            cx.emit(if conflicts { PrEvent::ResolveAndMerge(number) } else { PrEvent::Merge(number) });
-                        })))
-                    }),
-            )
-            .child(h_flex().mt_1().child(tab("pr-tab-overview", "Overview".into(), Tab::Overview, cx)).child(tab("pr-tab-files", files_label, Tab::Files, cx)));
+            .child(line())
+            .child(div().flex_none().child(status_row))
+            .when_some(self.error.clone(), |d, e| d.child(div().flex_none().child(message(e, style::bad()))))
+            .child(line())
+            .child(part("pr-description", "Description", String::new(), self.show_body).flex_none().on_click(cx.listener(|this, _, _, cx| {
+                this.show_body = !this.show_body;
+                cx.notify();
+            })))
+            .children(body.map(|b| div().flex_none().child(b)))
+            .child(line())
+            .child(part("pr-files", "Files changed", count, self.show_files).flex_none().on_click(cx.listener(|this, _, _, cx| {
+                this.show_files = !this.show_files;
+                cx.notify();
+            })))
+            .children(files.map(|f| div().flex_none().child(f)))
+    }
+}
 
-        let body = match self.tab {
-            Tab::Overview => {
-                let content = match &self.detail {
-                    None => div().text_sm().text_color(style::muted()).child("Loading…").into_any_element(),
-                    Some(Err(e)) => div().text_sm().text_color(style::bad()).child(e.clone()).into_any_element(),
-                    Some(Ok(d)) if d.body.trim().is_empty() => div().text_sm().text_color(style::muted()).child("No description.").into_any_element(),
-                    Some(Ok(d)) => div().text_sm().child(TextView::markdown("pr-body", d.body.clone())).into_any_element(),
-                };
-                div()
-                    .id("pr-overview")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(div().w_full().max_w(px(900.)).px_5().py_4().child(content))
-                    .into_any_element()
-            }
-            Tab::Files => match &self.files {
-                None => div().p_5().text_sm().text_color(style::muted()).child("Loading…").into_any_element(),
-                Some(Err(e)) => div().p_5().text_sm().text_color(style::bad()).child(e.clone()).into_any_element(),
-                Some(Ok(_)) => div().flex_1().min_h_0().child(Diff::new(&self.diff).size_full()).into_any_element(),
-            },
-        };
-        v_flex().size_full().bg(style::bg()).child(header).child(body)
+#[cfg(test)]
+mod tests {
+    use super::patch_rows;
+
+    #[test]
+    fn measures_each_file_of_a_patch() {
+        let patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n x\n-y\n+z\n\\ No newline at end of file\ndiff --git a/i.png b/i.png\nBinary files differ\n";
+        assert_eq!(patch_rows(patch), [4, 0]);
     }
 }
