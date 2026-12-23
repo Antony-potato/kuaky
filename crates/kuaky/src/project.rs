@@ -47,6 +47,7 @@ mod artifacts;
 mod triage;
 #[path = "autopilot.rs"]
 mod autopilot;
+pub(crate) use triage::short_age;
 #[path = "session_tree.rs"]
 mod session_tree;
 #[path = "right_panel.rs"]
@@ -572,13 +573,15 @@ impl ProjectView {
         });
         let repo = Repo::discover(&root);
         let graph = cx.new(|cx| GraphView::new(repo.clone(), cx));
-        let actions = cx.new(|_| crate::actions_panel::ActionsPanel::new(repo.clone()));
+        let saved_pins = state::get(cx).projects.get(root.to_string_lossy().as_ref()).map(|p| p.pinned_workflows.clone()).unwrap_or_default();
+        let actions = cx.new(|_| crate::actions_panel::ActionsPanel::new(repo.clone(), saved_pins));
         let actions_sub = cx.subscribe_in(&actions, window, |this, _, ev: &crate::actions_panel::ActionsEvent, window, cx| match ev {
             crate::actions_panel::ActionsEvent::Finished { title, message } => {
                 let shown = this.right_column_shown(cx) && this.is_section_open(SidePanel::Actions, cx);
                 this.notify(title.clone(), message.clone(), shown, window, cx);
                 cx.notify();
             }
+            crate::actions_panel::ActionsEvent::Pinned => this.persist(cx),
         });
         let graph_sub = cx.subscribe_in(&graph, window, |this, _, ev: &GraphEvent, window, cx| match ev {
             GraphEvent::OpenCommit { hash, short_hash, subject } => {
@@ -835,6 +838,7 @@ impl ProjectView {
         collapsed_lines.sort();
         let mut pinned_lines: Vec<String> = self.pinned_lines.iter().filter(|id| self.lines.get(id).is_some()).cloned().collect();
         pinned_lines.sort();
+        let pinned_workflows = self.actions.read(cx).pinned().to_vec();
         let session_filter = self.session_filter.to_key();
         let kept = |uid: &str| sessions.iter().any(|s| s.uid.as_deref() == Some(uid));
         let snoozed = self.snoozed.iter().filter(|(u, _)| kept(u)).map(|(u, t)| (u.clone(), *t)).collect();
@@ -858,6 +862,7 @@ impl ProjectView {
                     subagents_open,
                     collapsed_lines,
                     pinned_lines,
+                    pinned_workflows,
                     session_filter,
                     group_by_status,
                     snoozed,

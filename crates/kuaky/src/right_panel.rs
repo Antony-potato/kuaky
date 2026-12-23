@@ -474,13 +474,17 @@ impl ProjectView {
             SidePanel::Prs => ("list-filter", "Filter pull requests"),
             SidePanel::Map => ("maximize-2", "Open the full map"),
             SidePanel::Terminals => ("plus", "New terminal"),
+            SidePanel::Actions if self.actions.read(cx).history() => ("clock", "Back to workflows"),
+            SidePanel::Actions => ("clock", "Recent runs"),
             _ => return None,
         };
         let on = match p {
             SidePanel::Prs => self.pr_filters_shown,
+            SidePanel::Actions => self.actions.read(cx).history() && self.is_section_open(p, cx),
             _ => false,
         };
-        let always = on;
+        // En Actions el historial es la mitad de la sección: el botón no se esconde.
+        let always = on || (p == SidePanel::Actions && self.is_section_open(p, cx));
         Some(
             div()
                 .id(SharedString::from(format!("section-action-{}", p.key())))
@@ -496,6 +500,18 @@ impl ProjectView {
                     match p {
                         SidePanel::Map => this.open_board(None, window, cx),
                         SidePanel::Changes => this.open_all_changes(window, cx),
+                        SidePanel::Actions => {
+                            // Con la sección cerrada, abre directo el historial.
+                            let open = this.is_section_open(p, cx);
+                            this.actions.update(cx, |a, cx| {
+                                let show = !(open && a.history());
+                                a.show_history(show, cx)
+                            });
+                            if !open {
+                                this.set_section_open(p, true, cx);
+                                this.load_section(p, cx);
+                            }
+                        }
                         SidePanel::Prs => {
                             // Con la sección cerrada, el filtro también la abre.
                             this.pr_filters_shown = !(this.pr_filters_shown && this.is_section_open(p, cx));

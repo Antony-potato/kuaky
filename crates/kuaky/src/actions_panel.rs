@@ -1,11 +1,11 @@
-//! Panel derecho **Actions**: los workflows de GitHub Actions del repo, lanzar uno
-//! a mano (rama e inputs) y las últimas ejecuciones con re-run y cancelar.
+//! Panel derecho **Actions**: los workflows de GitHub Actions del repo (con búsqueda,
+//! filtros y fijados) para lanzarlos a mano, y su historial con re-run y cancelar.
 
 use crate::icons;
 use crate::style;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use kuaky_git::{Repo, Workflow, WorkflowInput, WorkflowRun};
@@ -15,6 +15,54 @@ use std::time::Duration;
 /// Una ejecución terminó y vale la pena avisar.
 pub enum ActionsEvent {
     Finished { title: String, message: String },
+    /// Cambiaron los workflows fijados: hay que guardarlos.
+    Pinned,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Show {
+    All,
+    Pinned,
+    Failed,
+}
+
+fn failed(run: &WorkflowRun) -> bool {
+    matches!(run.conclusion.as_str(), "failure" | "startup_failure" | "timed_out")
+}
+
+fn last_run(workflow: u64, runs: &[WorkflowRun]) -> Option<&WorkflowRun> {
+    runs.iter().find(|r| r.workflow_database_id == workflow)
+}
+
+/// Workflows que se listan: los fijados primero, sin mover el resto.
+fn pick_workflows<'a>(list: &'a [Workflow], runs: &[WorkflowRun], query: &str, show: Show, pinned: &[String]) -> Vec<&'a Workflow> {
+    let query = query.trim().to_lowercase();
+    let is_pinned = |w: &Workflow| pinned.contains(&w.path);
+    let mut out: Vec<&Workflow> = list
+        .iter()
+        .filter(|w| query.is_empty() || w.name.to_lowercase().contains(&query) || w.path.to_lowercase().contains(&query))
+        .filter(|w| match show {
+            Show::All => true,
+            Show::Pinned => is_pinned(w),
+            Show::Failed => last_run(w.id, runs).is_some_and(failed),
+        })
+        .collect();
+    out.sort_by_key(|w| !is_pinned(w));
+    out
+}
+
+/// Ejecuciones que se listan en el historial. `pinned`: ids de los workflows fijados.
+fn pick_runs<'a>(runs: &'a [WorkflowRun], query: &str, show: Show, pinned: &[u64], only: Option<u64>) -> Vec<&'a WorkflowRun> {
+    let query = query.trim().to_lowercase();
+    runs.iter()
+        .filter(|r| only.is_none_or(|id| r.workflow_database_id == id))
+        .filter(|r| query.is_empty() || [&r.display_title, &r.workflow_name, &r.head_branch].iter().any(|t| t.to_lowercase().contains(&query)))
+        .filter(|r| match show {
+            Show::All => true,
+            Show::Pinned => pinned.contains(&r.workflow_database_id),
+            Show::Failed => failed(r),
+        })
+        .collect()
 }
 
 enum Field {
@@ -35,8 +83,15 @@ pub struct ActionsPanel {
     runs: Option<Result<Vec<WorkflowRun>, String>>,
     loading: bool,
     started: bool,
-    /// Solo las ejecuciones de este workflow.
+    /// En el historial, solo las ejecuciones de este workflow.
     filter: Option<u64>,
+    /// Se ve el historial en lugar de los workflows.
+    history: bool,
+    /// Se crea al pintar por primera vez (necesita la ventana).
+    query: Option<(Entity<InputState>, Subscription)>,
+    show: Show,
+    /// Rutas de los workflows fijados.
+    pinned: Vec<String>,
     form: Option<RunForm>,
     busy: Option<String>,
     error: Option<String>,
@@ -55,7 +110,7 @@ pub struct ActionsPanel {
 impl EventEmitter<ActionsEvent> for ActionsPanel {}
 
 impl ActionsPanel {
-    pub fn new(repo: Option<Repo>) -> ActionsPanel {
+    pub fn new(repo: Option<Repo>, pinned: Vec<String>) -> ActionsPanel {
         ActionsPanel {
             repo,
             workflows: None,
@@ -63,6 +118,10 @@ impl ActionsPanel {
             loading: false,
             started: false,
             filter: None,
+            history: false,
+            query: None,
+            show: Show::All,
+            pinned,
             form: None,
             busy: None,
             error: None,
@@ -73,6 +132,32 @@ impl ActionsPanel {
             mine: HashSet::new(),
             launched: Vec::new(),
         }
+    }
+
+    pub fn pinned(&self) -> &[String] {
+        &self.pinned
+    }
+
+    pub fn history(&self) -> bool {
+        self.history
+    }
+
+    /// Cambia entre los workflows y las ejecuciones recientes.
+    pub fn show_history(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.history = show;
+        self.filter = None;
+        self.show = Show::All;
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn toggle_pin(&mut self, path: &str, cx: &mut Context<Self>) {
+        match self.pinned.iter().position(|p| p == path) {
+            Some(i) => drop(self.pinned.remove(i)),
+            None => self.pinned.push(path.to_string()),
+        }
+        cx.emit(ActionsEvent::Pinned);
+        cx.notify();
     }
 
     pub fn set_branch(&mut self, branch: Option<String>) {
@@ -124,7 +209,7 @@ impl ActionsPanel {
                 continue;
             }
             let mine = self.mine.remove(&r.database_id);
-            let failed = matches!(r.conclusion.as_str(), "failure" | "startup_failure" | "timed_out");
+            let failed = failed(r);
             let on_my_branch = self.branch.as_deref() == Some(r.head_branch.as_str());
             if !(mine || (failed && on_my_branch)) {
                 continue;
@@ -234,7 +319,7 @@ impl ActionsPanel {
         self.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let name = workflow.name.clone();
+            let (name, id) = (workflow.name.clone(), workflow.id);
             let b = branch.clone();
             let result = cx.background_executor().spawn(async move { repo.run_workflow(&workflow, &b, &inputs) }).await;
             let _ = this.update(cx, |this, cx| {
@@ -242,7 +327,10 @@ impl ActionsPanel {
                 match result {
                     Ok(()) => {
                         this.form = None;
-                        this.notice = Some(format!("Started {name} on {branch}. It shows up below in a few seconds."));
+                        // Se pasa al historial para verlo correr.
+                        this.show_history(true, cx);
+                        this.filter = Some(id);
+                        this.notice = Some(format!("Started {name} on {branch}. It shows up here in a few seconds."));
                         this.soon = true;
                     }
                     Err(e) => this.error = Some(format!("{e:#}")),
@@ -295,101 +383,82 @@ impl ActionsPanel {
         .detach();
     }
 
-    fn workflow_row(&self, w: &Workflow, cx: &mut Context<Self>) -> AnyElement {
+    fn workflow_row(&self, w: &Workflow, last: Option<&WorkflowRun>, cx: &mut Context<Self>) -> AnyElement {
         let id = w.id;
-        let selected = self.filter == Some(id);
-        let manual = w.dispatch.is_some();
         let disabled = w.state != "active";
-        let last = match &self.runs {
-            Some(Ok(runs)) => runs.iter().find(|r| r.workflow_database_id == id),
-            _ => None,
+        let form = self.form.as_ref().filter(|f| f.workflow.id == id);
+        let pinned = self.pinned.contains(&w.path);
+        let manual = w.dispatch.is_some() && !disabled;
+        let how = match &w.dispatch {
+            _ if disabled => "Disabled on GitHub.",
+            Some(_) => "Click to see its runs.",
+            None => "Runs on its own triggers (push, PR…). Add `workflow_dispatch:` under `on:` to launch it from here.",
         };
-        let tip: SharedString = format!("{} · click to show only its runs", w.path).into();
-        let wf = w.clone();
-        h_flex()
-            .id(("workflow", id as usize))
+        let tip: SharedString = format!("{}\n{}\n{how}", w.name, w.path).into();
+        let group: SharedString = format!("workflow-{id}").into();
+        let (path, wf, open) = (w.path.clone(), w.clone(), form.is_some());
+        let row = h_flex()
+            .id(group.clone())
+            .group(group.clone())
+            .relative()
+            .h(px(28.))
             .px_2()
-            .py_1()
             .gap_2()
             .items_center()
             .rounded_md()
             .cursor_pointer()
-            .when(selected, |d| d.bg(style::panel_hover()))
+            .text_size(px(13.))
+            .when(open, |d| d.bg(style::panel_hover()))
             .hover(|d| d.bg(style::panel_hover()))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(match last {
                 Some(r) => run_icon(r, ("wf-spin", id as usize)),
                 None => icons::ui("workflow", px(13.), style::faint()).into_any_element(),
             })
+            .child(div().flex_1().min_w_0().truncate().text_color(if disabled { style::faint() } else { style::text() }).child(w.name.clone()))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(if disabled { style::faint() } else { style::text() })
-                    .child(w.name.clone()),
+                small(format!("workflow-pin-{id}").into(), "pin", if pinned { "Unpin" } else { "Pin to the top" }, if pinned { style::text() } else { style::muted() })
+                    // Oculto no ocupa lugar: sale encima del nombre al pasar el mouse.
+                    .when(!pinned, |d| {
+                        d.absolute().top(px(4.)).right(px(if manual { 32. } else { 6. })).bg(style::panel_hover()).invisible().group_hover(group, |d| d.visible())
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_pin(&path, cx);
+                    })),
             )
-            .when(disabled, |d| d.child(div().text_xs().text_color(style::faint()).child("disabled")))
-            .when(manual && !disabled, |d| {
-                d.child(
-                    h_flex()
-                        .id(("workflow-run", id as usize))
-                        .gap_1()
-                        .px_2()
-                        .py_0p5()
-                        .items_center()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(style::border())
-                        .text_xs()
-                        .text_color(style::text())
-                        .hover(|d| d.bg(style::border()))
-                        .child(icons::ui("play", px(11.), style::text()))
-                        .child("Run")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.open_form(wf.clone(), window, cx);
-                        })),
-                )
-            })
-            .when(!manual && !disabled, |d| {
-                d.child(
-                    div()
-                        .id(("workflow-auto", id as usize))
-                        .text_xs()
-                        .text_color(style::faint())
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Runs on its own triggers (push, PR…). Add `workflow_dispatch:` under `on:` to launch it from here.").build(window, cx)
-                        })
-                        .child("auto"),
-                )
+            .when(manual, |d| {
+                d.child(small(format!("workflow-run-{id}").into(), "play", "Run…", style::text()).on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if open {
+                        this.form = None;
+                        this.error = None;
+                        cx.notify();
+                    } else {
+                        this.open_form(wf.clone(), window, cx);
+                    }
+                })))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.filter = if this.filter == Some(id) { None } else { Some(id) };
-                cx.notify();
-            }))
-            .into_any_element()
+                this.show_history(true, cx);
+                this.filter = Some(id);
+            }));
+        match form {
+            Some(form) => v_flex().child(row).child(self.form_view(form, cx)).into_any_element(),
+            None => row.into_any_element(),
+        }
     }
 
     fn form_view(&self, form: &RunForm, cx: &mut Context<Self>) -> AnyElement {
         let label = |text: String| div().text_xs().text_color(style::muted()).child(text);
         v_flex()
-            .mx_2()
+            .mt_1()
             .mb_2()
             .p_2()
             .gap_2()
             .rounded_lg()
             .border_1()
             .border_color(style::border())
-            .bg(style::panel())
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(icons::ui("play", px(12.), style::text()))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(format!("Run {}", form.workflow.name))),
-            )
             .child(v_flex().gap_1().child(label("Branch".into())).child(Input::new(&form.branch)))
             .children(form.fields.iter().enumerate().map(|(i, (input, field))| {
                 let title = if input.required { format!("{} *", input.name) } else { input.name.clone() };
@@ -409,7 +478,7 @@ impl ActionsPanel {
                                     .h(px(14.))
                                     .p(px(2.))
                                     .rounded_full()
-                                    .bg(if on { style::accent().into() } else { style::border() })
+                                    .bg(if on { style::muted() } else { style::border() })
                                     .child(div().size(px(10.)).rounded_full().bg(style::text()).when(on, |d| d.ml(px(10.)))),
                             )
                             .child(if on { "true" } else { "false" })
@@ -456,6 +525,8 @@ impl ActionsPanel {
                     })
                     .child(control)
             }))
+            // Junto a los botones: es donde se está mirando al lanzar.
+            .children(self.error.clone().map(|e| div().text_xs().text_color(style::bad()).whitespace_normal().child(e)))
             .child(
                 h_flex()
                     .gap_2()
@@ -489,7 +560,7 @@ impl ActionsPanel {
                             .text_color(style::bg())
                             .cursor_pointer()
                             .hover(|d| d.opacity(0.9))
-                            .child(if self.busy.is_some() { "Starting…" } else { "Run workflow" })
+                            .child(if self.busy.is_some() { "Starting…" } else { "Run" })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.busy.is_none() {
                                     this.dispatch(cx);
@@ -505,26 +576,14 @@ impl ActionsPanel {
         let url = run.url.clone();
         let group: SharedString = format!("run-{id}").into();
         let when = run.created_at.parse::<jiff::Timestamp>().ok().map(ago).unwrap_or_default();
-        let detail = [run.workflow_name.as_str(), run.head_branch.as_str(), run.event.as_str(), when.as_str()]
-            .iter()
-            .filter(|s| !s.is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let small = |id: SharedString, icon: &'static str, tip: &'static str| {
-            div()
-                .id(id)
-                .p_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(|d| d.bg(style::border()))
-                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                .child(icons::ui(icon, px(12.), style::muted()))
-        };
+        let detail = [run.workflow_name.as_str(), run.head_branch.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+        let tip: SharedString = format!("{}\n#{} · {}\nOpen its logs on GitHub", run.display_title, run.number, run.event).into();
+        let small = |id: SharedString, icon: &'static str, tip: &'static str| small(id, icon, tip, style::muted());
         let failed = run.conclusion == "failure";
         h_flex()
             .id(("run", id as usize))
             .group(group.clone())
+            .relative()
             .px_2()
             .py_1()
             .gap_2()
@@ -537,12 +596,23 @@ impl ActionsPanel {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().text_sm().child(run.display_title.clone()))
-                    .child(div().truncate().text_xs().text_color(style::faint()).child(format!("#{} · {detail}", run.number))),
+                    .child(div().truncate().text_size(px(13.)).child(run.display_title.clone()))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(style::faint())
+                            .child(div().flex_1().min_w_0().truncate().child(detail))
+                            .child(div().flex_none().child(when)),
+                    ),
             )
             .child(
                 h_flex()
-                    .gap_0p5()
+                    .absolute()
+                    .top(px(3.))
+                    .right(px(4.))
+                    .rounded_sm()
+                    .bg(style::panel_hover())
                     .invisible()
                     .group_hover(group, |s| s.visible())
                     .when(run.running(), |d| {
@@ -566,7 +636,7 @@ impl ActionsPanel {
                         })))
                     }),
             )
-            .tooltip(|window, cx| Tooltip::new("Open on GitHub (logs)").build(window, cx))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .on_click(move |_, _, cx| cx.open_url(&url))
             .into_any_element()
     }
@@ -597,129 +667,211 @@ fn run_icon(run: &WorkflowRun, id: (&'static str, usize)) -> AnyElement {
 }
 
 fn ago(ts: jiff::Timestamp) -> String {
-    let secs = jiff::Timestamp::now().duration_since(ts).as_secs().max(0) as u64;
-    if secs < 60 {
-        "just now".into()
-    } else {
-        format!("{} ago", style::duration(secs))
+    crate::project::short_age(jiff::Timestamp::now().duration_since(ts).as_secs())
+}
+
+/// Botón de icono dentro de una fila.
+fn small(id: SharedString, icon: &'static str, tip: &'static str, color: Rgba) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .p_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .hover(|d| d.bg(style::border()))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(icons::ui(icon, px(12.), color))
+}
+
+fn message(text: impl Into<SharedString>, color: Rgba) -> AnyElement {
+    div().px_2().py_1p5().text_xs().text_color(color).whitespace_normal().child(text.into()).into_any_element()
+}
+
+impl ActionsPanel {
+    /// Datos de ejemplo para capturas: el repo de prueba no tiene remoto.
+    /// `KUAKY_DEMO_ACTIONS=list|form|history`.
+    #[cfg(feature = "screenshot")]
+    fn demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(what) = std::env::var("KUAKY_DEMO_ACTIONS") else { return };
+        if matches!(&self.workflows, Some(Ok(list)) if !list.is_empty()) {
+            return;
+        }
+        let yaml = "on:\n  workflow_dispatch:\n    inputs:\n      environment:\n        type: choice\n        options: [staging, production]\n      dry_run:\n        type: boolean\n        default: true\n      note:\n        description: Shown in the release notes\n";
+        let flow = |id: u64, name: &str, manual: bool| Workflow {
+            id,
+            name: name.into(),
+            path: format!(".github/workflows/{id}.yml"),
+            state: "active".into(),
+            dispatch: manual.then(|| kuaky_git::actions::dispatch_inputs(yaml)).flatten(),
+        };
+        let list = vec![
+            flow(1, "CI", false),
+            flow(2, "Deploy web to staging", true),
+            flow(3, "Lint and types", false),
+            flow(4, "Release desktop app", true),
+            flow(5, "Nightly database backup", true),
+        ];
+        let runs = [(1, "success", "Cache the product search"), (3, "failure", "Queue edits while offline"), (4, "success", "Release 1.4"), (2, "", "Deploy web to staging")]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (w, conclusion, title))| {
+                serde_json::from_value(serde_json::json!({
+                    "databaseId": i, "number": 200 + i, "displayTitle": title, "workflowName": list[*w as usize - 1].name, "workflowDatabaseId": w,
+                    "status": if conclusion.is_empty() { "in_progress" } else { "completed" }, "conclusion": conclusion, "headBranch": "feat/offline-sync",
+                    "event": "push", "url": "", "createdAt": (jiff::Timestamp::now() - jiff::SignedDuration::from_mins(7 * i as i64)).to_string()
+                }))
+                .ok()
+            })
+            .collect();
+        self.pinned = vec![list[3].path.clone()];
+        if what == "form" {
+            self.open_form(list[3].clone(), window, cx);
+        }
+        self.history = what == "history";
+        self.workflows = Some(Ok(list));
+        self.runs = Some(Ok(runs));
+    }
+
+    fn search_row(&self, input: &Entity<InputState>, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .h(px(28.))
+            .pl_2()
+            .pr_1()
+            .gap_1()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(style::border())
+            .child(icons::ui("search", px(12.), style::faint()))
+            .child(div().flex_1().min_w_0().child(Input::new(input).small().appearance(false)))
+            .child(
+                small("actions-refresh".into(), "refresh-cw", "Refresh", if self.loading { style::faint() } else { style::muted() })
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+            )
+    }
+
+    fn chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex().gap_1().children([(Show::All, "All"), (Show::Pinned, "Pinned"), (Show::Failed, "Failed")].map(|(show, name)| {
+            let on = self.show == show;
+            div()
+                .id(name)
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .text_xs()
+                .cursor_pointer()
+                .text_color(if on { style::text() } else { style::muted() })
+                .when(on, |d| d.bg(style::panel_hover()))
+                .hover(|d| d.text_color(style::text()))
+                .child(name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.show = show;
+                    cx.notify();
+                }))
+        }))
+    }
+
+    /// En el historial de un solo workflow: cuál es, y cómo volver a ver todos.
+    fn only_row(&self, name: String, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .id("actions-only")
+            .px_2()
+            .py_1()
+            .gap_1p5()
+            .items_center()
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .text_color(style::muted())
+            .hover(|d| d.bg(style::panel_hover()))
+            .tooltip(|window, cx| Tooltip::new("Show the runs of every workflow").build(window, cx))
+            .child(div().min_w_0().truncate().child(format!("Only {name}")))
+            .child(icons::ui("x", px(11.), style::faint()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.filter = None;
+                cx.notify();
+            }))
+    }
+
+    fn workflow_list(&self, query: &str, cx: &mut Context<Self>) -> AnyElement {
+        let runs = self.runs.as_ref().and_then(|r| r.as_ref().ok()).map_or(&[][..], |r| r);
+        match &self.workflows {
+            None => message("Loading workflows…", style::muted()),
+            Some(Err(e)) => message(e.clone(), style::bad()),
+            Some(Ok(list)) if list.is_empty() => message("No workflows in .github/workflows.", style::muted()),
+            Some(Ok(list)) => {
+                let shown = pick_workflows(list, runs, query, self.show, &self.pinned);
+                if shown.is_empty() {
+                    return message(if self.show == Show::Pinned && query.is_empty() { "Pin the ones you use most with the pin on their row." } else { "No workflows match." }, style::muted());
+                }
+                v_flex().children(shown.into_iter().map(|w| self.workflow_row(w, last_run(w.id, runs), cx))).into_any_element()
+            }
+        }
+    }
+
+    fn run_list(&self, query: &str, cx: &mut Context<Self>) -> AnyElement {
+        match &self.runs {
+            None => message("Loading runs…", style::muted()),
+            Some(Err(e)) => message(e.clone(), style::bad()),
+            Some(Ok(runs)) => {
+                let flows = self.workflows.as_ref().and_then(|w| w.as_ref().ok()).map_or(&[][..], |w| w);
+                let pinned: Vec<u64> = flows.iter().filter(|w| self.pinned.contains(&w.path)).map(|w| w.id).collect();
+                let shown = pick_runs(runs, query, self.show, &pinned, self.filter);
+                let only = self.filter.and_then(|id| flows.iter().find(|w| w.id == id)).map(|w| w.name.clone());
+                v_flex()
+                    .children(only.map(|name| self.only_row(name, cx)))
+                    .when(shown.is_empty(), |d| d.child(message("No recent runs here.", style::muted())))
+                    .children(shown.into_iter().map(|r| self.run_row(r, cx)))
+                    .into_any_element()
+            }
+        }
     }
 }
 
 impl Render for ActionsPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "screenshot")]
-        if std::env::var("KUAKY_DEMO_ACTIONS").is_ok() && self.form.is_none() {
-            if let Some(Ok(list)) = &mut self.workflows {
-                if !list.iter().any(|w| w.id == 1) {
-                    let yaml = "on:\n  workflow_dispatch:\n    inputs:\n      environment:\n        type: choice\n        options: [staging, production]\n      dry_run:\n        type: boolean\n        default: true\n      note:\n        description: Shown in the release notes\n";
-                    let demo = Workflow { id: 1, name: "Deploy".into(), path: ".github/workflows/deploy.yml".into(), state: "active".into(), dispatch: kuaky_git::actions::dispatch_inputs(yaml) };
-                    list.insert(0, demo.clone());
-                    self.open_form(demo, _window, cx);
-                }
-            }
-        }
+        self.demo(window, cx);
         if self.repo.is_none() {
-            return div().p_3().text_xs().text_color(style::muted()).child("This folder is not a git repository.").into_any_element();
+            return div().px_2().child(message("This folder is not a git repository.", style::muted())).into_any_element();
         }
-        let section = |title: String| div().px_3().pt_3().pb_1().text_xs().text_color(style::faint()).child(title);
-        let workflows = match &self.workflows {
-            None => div().px_3().py_2().text_xs().text_color(style::muted()).child("Loading workflows…").into_any_element(),
-            Some(Err(e)) => div().px_3().py_2().text_xs().text_color(style::bad()).whitespace_normal().child(e.clone()).into_any_element(),
-            Some(Ok(list)) if list.is_empty() => div()
-                .px_3()
-                .py_2()
-                .text_xs()
-                .text_color(style::muted())
-                .whitespace_normal()
-                .child("No workflows in .github/workflows.")
-                .into_any_element(),
-            Some(Ok(list)) => v_flex().px_1().children(list.clone().iter().map(|w| self.workflow_row(w, cx))).into_any_element(),
-        };
-        let filter_name = self.filter.and_then(|id| match &self.workflows {
-            Some(Ok(list)) => list.iter().find(|w| w.id == id).map(|w| w.name.clone()),
-            _ => None,
-        });
-        let runs = match &self.runs {
-            None => div().px_3().py_2().text_xs().text_color(style::muted()).child("Loading runs…").into_any_element(),
-            Some(Err(e)) => div().px_3().py_2().text_xs().text_color(style::bad()).whitespace_normal().child(e.clone()).into_any_element(),
-            Some(Ok(list)) => {
-                let shown: Vec<WorkflowRun> = list.iter().filter(|r| self.filter.is_none_or(|f| r.workflow_database_id == f)).take(20).cloned().collect();
-                if shown.is_empty() {
-                    div().px_3().py_2().text_xs().text_color(style::muted()).child("No runs yet.").into_any_element()
-                } else {
-                    v_flex().px_1().children(shown.iter().map(|r| self.run_row(r, cx))).into_any_element()
-                }
+        let input = match &self.query {
+            Some((input, _)) => input.clone(),
+            None => {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+                let sub = cx.subscribe(&input, |_, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        cx.notify();
+                    }
+                });
+                self.query = Some((input.clone(), sub));
+                input
             }
         };
-        let form = self.form.as_ref().map(|f| self.form_view(f, cx));
-        div()
+        let query = input.read(cx).value().to_string();
+        let form_shown = self.form.is_some() && !self.history;
+        v_flex()
             .id("actions-panel")
-            .size_full()
-            .overflow_y_scroll()
-            .child(
-                v_flex()
-                    .pb_3()
-                    .child(
-                        h_flex()
-                            .pr_2()
-                            .items_center()
-                            .child(div().flex_1().child(section("WORKFLOWS".into())))
-                            .child(
-                                div()
-                                    .id("actions-refresh")
-                                    .mt_2()
-                                    .p_1()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(style::panel_hover()))
-                                    .tooltip(|window, cx| Tooltip::new("Refresh").build(window, cx))
-                                    .child(icons::ui("refresh-cw", px(12.), if self.loading { style::faint() } else { style::muted() }))
-                                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                            ),
-                    )
-                    .child(workflows)
-                    .when_some(form, |d, f| d.child(div().pt_1().child(f)))
-                    .when_some(self.error.clone(), |d, e| d.child(div().px_3().py_1().text_xs().text_color(style::bad()).whitespace_normal().child(e)))
-                    .when_some(self.notice.clone(), |d, n| {
-                        let id = SharedString::from(format!("notice-{n}"));
-                        let note = div().px_3().py_1().text_xs().text_color(style::muted()).whitespace_normal().child(n);
-                        d.child(crate::motion::fade_in(note, id, crate::motion::NORMAL))
-                    })
-                    .child(
-                        h_flex()
-                            .pr_3()
-                            .items_center()
-                            .child(div().flex_1().child(section(match &filter_name {
-                                Some(name) => format!("RUNS · {}", name.to_uppercase()),
-                                None => "RECENT RUNS".into(),
-                            })))
-                            .when(filter_name.is_some(), |d| {
-                                d.child(
-                                    div()
-                                        .id("actions-all")
-                                        .mt_2()
-                                        .text_xs()
-                                        .text_color(style::muted())
-                                        .cursor_pointer()
-                                        .hover(|d| d.text_color(style::text()))
-                                        .child("Show all")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.filter = None;
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
-                    )
-                    .child(runs),
-            )
+            .w_full()
+            .px_2()
+            .pb_1()
+            .gap_1()
+            .child(self.search_row(&input, cx))
+            .child(self.chips(cx))
+            .when(!form_shown, |d| d.children(self.error.clone().map(|e| message(e, style::bad()))))
+            .when_some(self.notice.clone(), |d, n| {
+                let id = SharedString::from(format!("notice-{n}"));
+                d.child(crate::motion::fade_in(div().child(message(n, style::muted())), id, crate::motion::NORMAL))
+            })
+            .child(if self.history { self.run_list(&query, cx) } else { self.workflow_list(&query, cx) })
             .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ActionsPanel;
-    use kuaky_git::WorkflowRun;
+    use super::{ActionsPanel, Show, pick_runs, pick_workflows};
+    use kuaky_git::{Workflow, WorkflowRun};
 
     fn run(id: u64, status: &str, conclusion: &str, branch: &str, event: &str) -> WorkflowRun {
         serde_json::from_value(serde_json::json!({
@@ -731,8 +883,26 @@ mod tests {
     }
 
     #[test]
+    fn finds_workflows_with_the_pinned_ones_first() {
+        let flow = |id: u64, name: &str| Workflow { id, name: name.into(), path: format!("{id}.yml"), state: "active".into(), dispatch: None };
+        let list = [flow(1, "CI"), flow(7, "Deploy web"), flow(3, "Deploy docs")];
+        let runs = [run(2, "completed", "success", "main", "push"), run(1, "completed", "failure", "main", "push")];
+        let pinned = ["3.yml".to_string()];
+        let names = |query, show| pick_workflows(&list, &runs, query, show, &pinned).iter().map(|w| w.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names("", Show::All), ["Deploy docs", "CI", "Deploy web"]);
+        assert_eq!(names(" deploy ", Show::All), ["Deploy docs", "Deploy web"]);
+        assert_eq!(names("", Show::Pinned), ["Deploy docs"]);
+        // Cuenta la última: falló antes, pero ya pasó.
+        assert!(names("", Show::Failed).is_empty());
+        let ids = |query, show, only| pick_runs(&runs, query, show, &[], only).iter().map(|r| r.database_id).collect::<Vec<_>>();
+        assert_eq!(ids("", Show::Failed, None), [1]);
+        assert_eq!(ids("main", Show::All, Some(7)), [2, 1]);
+        assert!(ids("", Show::All, Some(3)).is_empty());
+    }
+
+    #[test]
     fn announces_only_what_matters() {
-        let mut p = ActionsPanel::new(None);
+        let mut p = ActionsPanel::new(None, Vec::new());
         p.set_branch(Some("main".into()));
         // Primera carga: lo que ya terminó no se anuncia.
         assert!(p.track(&[run(1, "completed", "failure", "main", "push")], true).is_empty());
