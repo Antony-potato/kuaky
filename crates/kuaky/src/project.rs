@@ -47,6 +47,7 @@ mod artifacts;
 mod triage;
 #[path = "autopilot.rs"]
 mod autopilot;
+pub use autopilot::WatchedPr;
 pub(crate) use triage::short_age;
 #[path = "session_tree.rs"]
 mod session_tree;
@@ -534,6 +535,7 @@ pub struct ProjectView {
     snoozed: HashMap<String, i64>,
     /// Encargos entre sesiones: quien trabaja → quien espera su respuesta.
     reports: HashMap<String, String>,
+    watched_prs: std::collections::BTreeMap<u64, WatchedPr>,
     /// Sesiones (uid) dadas por terminadas, y cuándo.
     settled: HashMap<String, i64>,
     /// Secciones plegables (pospuestas, terminadas) que el usuario abrió.
@@ -711,6 +713,7 @@ impl ProjectView {
             line_filter: None,
             snoozed: saved.snoozed.clone().into_iter().collect(),
             reports: HashMap::new(),
+            watched_prs: saved.watched_prs.clone(),
             settled: saved.settled.clone().into_iter().collect(),
             open_sections: Vec::new(),
             row_menu: None,
@@ -748,6 +751,7 @@ impl ProjectView {
         this.detect_agents(cx);
         this.start_git_refresh(cx);
         this.start_pr_refresh(cx);
+        this.start_pr_watch(window, cx);
         this.start_limits_refresh(cx);
         for file in &saved.files {
             let path = this.root.join(file);
@@ -844,6 +848,7 @@ impl ProjectView {
         let snoozed = self.snoozed.iter().filter(|(u, _)| kept(u)).map(|(u, t)| (u.clone(), *t)).collect();
         let settled = self.settled.iter().filter(|(u, _)| kept(u)).map(|(u, t)| (u.clone(), *t)).collect();
         let group_by_status = !self.group_by_line;
+        let watched_prs = self.watched_prs.clone();
         let canvas = self.tabs.iter().find_map(|t| match &t.kind {
             TabKind::Canvas(v) => Some(v.read(cx).current().unwrap_or_default()),
             _ => None,
@@ -867,6 +872,7 @@ impl ProjectView {
                     group_by_status,
                     snoozed,
                     settled,
+                    watched_prs,
                     canvas,
                     browser,
                 },
@@ -2121,6 +2127,10 @@ impl ProjectView {
                     }
                 }
                 ChatEvent::OpenPr(n) => this.open_pr(*n, window, cx),
+                ChatEvent::WatchPr(n, on) => {
+                    let uid = view.read(cx).uid.clone();
+                    this.watch_pr(*n, &uid, *on, window, cx);
+                }
                 ChatEvent::OpenChanges => {
                     let cwd = view.read(cx).workdir.clone();
                     this.open_session_changes(&cwd, window, cx);

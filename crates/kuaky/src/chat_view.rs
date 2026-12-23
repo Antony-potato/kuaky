@@ -127,6 +127,8 @@ pub enum ChatEvent {
     OpenPr(u64),
     /// Merge (o resolver y merge) del PR de esta sesión.
     MergePr(u64),
+    /// Vigilar (o dejar de vigilar) el PR de esta sesión.
+    WatchPr(u64, bool),
     /// Ver los cambios de la copia en la que trabaja esta sesión.
     OpenChanges,
     /// Una terminal en la carpeta donde trabaja esta sesión.
@@ -302,6 +304,8 @@ pub struct ChatView {
     pub mentioned_prs: Vec<u64>,
     /// PR de esta sesión: (número, tiene conflictos). Lo pone el proyecto.
     pub pr: Option<(u64, bool)>,
+    /// kuaky avisa a este chat cuando pasa algo en su PR. Lo pone el proyecto.
+    pub watching_pr: bool,
     /// Rama en la que trabaja. La pone el proyecto.
     pub place: Option<String>,
     /// Carpeta donde trabaja ahora: `launch.cwd`, o el worktree al que se cambió el agente.
@@ -445,6 +449,7 @@ impl ChatView {
             follow: false,
             mentioned_prs: Vec::new(),
             pr: None,
+            watching_pr: false,
             place: None,
             workdir: cwd.clone(),
             place_hints: Vec::new(),

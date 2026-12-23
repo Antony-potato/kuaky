@@ -10,6 +10,36 @@ impl ChatView {
         (!self.plan.is_empty()).then(|| (self.plan.iter().filter(|e| e.status == "completed").count(), self.plan.len()))
     }
 
+    /// Vigilar el PR: este chat recibe un mensaje cuando fallan sus pruebas, entra en conflicto o lo comentan.
+    fn watch_pr_button(&self, n: u64, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self.watching_pr;
+        h_flex()
+            .id("details-watch-pr")
+            .px_1p5()
+            .py_0p5()
+            .gap_1()
+            .items_center()
+            .rounded_md()
+            .cursor_pointer()
+            .text_color(if on { style::text() } else { style::muted() })
+            .hover(|d| d.bg(style::panel_hover()))
+            .tooltip(move |window, cx| {
+                Tooltip::new(if on {
+                    "Stop watching this pull request"
+                } else {
+                    "Failed checks, conflicts and team comments are sent to this chat so the agent fixes them"
+                })
+                .build(window, cx)
+            })
+            .child(crate::icons::ui(if on { "eye" } else { "bell" }, px(12.), if on { style::text() } else { style::muted() }))
+            .child(if on { "Watching" } else { "Watch" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.watching_pr = !on;
+                cx.emit(ChatEvent::WatchPr(n, !on));
+                cx.notify();
+            }))
+    }
+
     /// Cuánto del contexto lleva usado, en %.
     pub fn context_used(&self) -> Option<f64> {
         let (used, size, _) = self.usage.filter(|(_, size, _)| *size > 0)?;
@@ -72,7 +102,8 @@ impl ChatView {
                                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(ChatEvent::OpenPr(n)))),
                         )
                         .when(conflicts, |d| d.child(div().text_color(style::bad()).child("Conflicts")))
-                        .child(div().flex_1()),
+                        .child(div().flex_1())
+                        .child(self.watch_pr_button(n, cx)),
                 )
             })
             // El avance del plan ya va en el título de la sección.

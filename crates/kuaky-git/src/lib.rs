@@ -6,6 +6,7 @@ pub mod conflicts;
 mod env;
 pub mod graph;
 mod parse;
+pub mod watch;
 
 pub use actions::{Workflow, WorkflowInput, WorkflowRun};
 pub use conflicts::{ConflictBlock, ConflictChoice, ConflictFile};
