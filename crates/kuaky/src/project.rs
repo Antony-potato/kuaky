@@ -49,12 +49,15 @@ mod triage;
 mod autopilot;
 pub use autopilot::WatchedPr;
 pub(crate) use triage::short_age;
+#[path = "compare.rs"]
+mod compare;
 #[path = "session_tree.rs"]
 mod session_tree;
 #[path = "right_panel.rs"]
 mod right_panel;
 #[path = "doc_pane.rs"]
 mod doc_pane;
+pub use compare::Comparison;
 pub(crate) use prs::pr_numbers_in;
 pub use metro::LiveSummary;
 
@@ -274,6 +277,7 @@ enum TabKind {
     Pr(Entity<crate::pr_view::PrView>),
     Canvas(Entity<crate::canvas_view::CanvasView>),
     Preview(Entity<crate::preview_view::PreviewView>),
+    Compare(Entity<compare::CompareView>),
 }
 
 struct Tab {
@@ -536,6 +540,8 @@ pub struct ProjectView {
     /// Encargos entre sesiones: quien trabaja → quien espera su respuesta.
     reports: HashMap<String, String>,
     watched_prs: std::collections::BTreeMap<u64, WatchedPr>,
+    comparisons: Vec<Comparison>,
+    compare_modal: Option<compare::CompareModal>,
     /// Sesiones (uid) dadas por terminadas, y cuándo.
     settled: HashMap<String, i64>,
     /// Secciones plegables (pospuestas, terminadas) que el usuario abrió.
@@ -714,6 +720,8 @@ impl ProjectView {
             snoozed: saved.snoozed.clone().into_iter().collect(),
             reports: HashMap::new(),
             watched_prs: saved.watched_prs.clone(),
+            comparisons: saved.comparisons.clone(),
+            compare_modal: None,
             settled: saved.settled.clone().into_iter().collect(),
             open_sections: Vec::new(),
             row_menu: None,
@@ -848,7 +856,7 @@ impl ProjectView {
         let snoozed = self.snoozed.iter().filter(|(u, _)| kept(u)).map(|(u, t)| (u.clone(), *t)).collect();
         let settled = self.settled.iter().filter(|(u, _)| kept(u)).map(|(u, t)| (u.clone(), *t)).collect();
         let group_by_status = !self.group_by_line;
-        let watched_prs = self.watched_prs.clone();
+        let (watched_prs, comparisons) = (self.watched_prs.clone(), self.comparisons.clone());
         let canvas = self.tabs.iter().find_map(|t| match &t.kind {
             TabKind::Canvas(v) => Some(v.read(cx).current().unwrap_or_default()),
             _ => None,
@@ -873,6 +881,7 @@ impl ProjectView {
                     snoozed,
                     settled,
                     watched_prs,
+                    comparisons,
                     canvas,
                     browser,
                 },
@@ -1291,6 +1300,8 @@ impl ProjectView {
                                 v.submit_text(t.into(), cx);
                             }
                         }),
+                        "compare" => this.demo_compare(false, window, cx),
+                        "compare-start" => this.demo_compare(true, window, cx),
                         // Objetivos con subramas, para ver el árbol de sesiones.
                         "tree" => this.demo_tree(&view, window, cx),
                         "report" => {
@@ -3675,6 +3686,7 @@ impl ProjectView {
             TabKind::Pr(v) => v.clone().into_any_element(),
             TabKind::Canvas(v) => v.clone().into_any_element(),
             TabKind::Preview(v) => v.clone().into_any_element(),
+            TabKind::Compare(v) => v.clone().into_any_element(),
         }
     }
 
@@ -4580,12 +4592,14 @@ impl Render for ProjectView {
             .when_some(self.rename_modal.as_ref().map(|m| self.rename_overlay(m, cx)), |d, el| d.child(el))
             .when(self.board.is_some(), |d| d.child(self.board_overlay(cx)))
             .when_some(self.merge_modal.as_ref().map(|m| self.merge_overlay(m, cx)), |d, el| d.child(el))
+            .when_some(self.compare_modal.as_ref().map(|m| self.compare_overlay(m, cx)), |d, el| d.child(el))
             // Algo flota sobre el centro: el lienzo (ventana nativa) se esconde para no taparlo.
             .when(
                 self.quick_open.is_some()
                     || self.rename_modal.is_some()
                     || self.board.is_some()
                     || self.merge_modal.is_some()
+                    || self.compare_modal.is_some()
                     || self.new_session_menu
                     || self.session_filter_menu
                     || self.row_menu.is_some()

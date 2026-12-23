@@ -205,6 +205,9 @@ pub struct ProjectState {
     /// PRs vigilados: número → quién recibe los avisos y qué se avisó ya.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub watched_prs: BTreeMap<u64, crate::project::WatchedPr>,
+    /// Comparaciones de modelos hechas en este proyecto.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comparisons: Vec<crate::project::Comparison>,
     /// Pestaña del lienzo abierta, con el artefacto que mostraba ("" si ninguno).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canvas: Option<String>,

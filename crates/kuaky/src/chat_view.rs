@@ -1344,6 +1344,19 @@ impl ChatView {
         Some(text.join("\n\n").trim().to_string()).filter(|t| !t.is_empty())
     }
 
+    /// Cuánto lleva trabajado en esta conversación (con el turno en curso).
+    pub fn work_time(&self) -> Option<Duration> {
+        let running = self.status == ChatStatus::Running;
+        let last = self.turns.len().saturating_sub(1);
+        let total: Duration = self
+            .turns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| if running && i == last { t.started.map(|s| s.elapsed()) } else { t.duration })
+            .sum();
+        (!total.is_zero()).then_some(total)
+    }
+
     pub fn push_notice(&mut self, text: String, cx: &mut Context<Self>) {
         self.current_turn().items.push(Item::Notice(text));
         cx.notify();

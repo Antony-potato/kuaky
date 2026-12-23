@@ -320,6 +320,10 @@ impl ProjectView {
         if shown.is_some_and(|t| matches!(t.kind, TabKind::Chat { .. })) {
             out.push(Entry::action("search", "Find in this chat", key("⌘F", "Ctrl+F"), Run::FindInChat));
         }
+        out.push(Entry::action("columns-3", "Compare models on one task…", "", Run::Compare));
+        out.extend(self.comparisons.iter().rev().map(|c| {
+            Entry::action("columns-3", &format!("Comparison: {}", crate::lines::short(&c.task, 60)), "", Run::OpenComparison(c.id.clone()))
+        }));
         out.push(Entry::action("terminal", "New terminal", key("⌘T", "Ctrl+Shift+T"), Run::NewTerminal));
         out.push(Entry::action("search", "Search in project", key("⌘⇧F", "Ctrl+Shift+F"), Run::SearchProject));
         out.push(Entry::action("route", "Open the map", "", Run::Map));
@@ -358,6 +362,12 @@ impl ProjectView {
             Run::FindInChat => {
                 if let Some(chat) = shown.and_then(|(_, uid)| self.chat_view_of(&uid, cx)) {
                     chat.update(cx, |v, cx| v.open_find(window, cx));
+                }
+            }
+            Run::Compare => self.open_compare_modal(window, cx),
+            Run::OpenComparison(id) => {
+                if let Some(c) = self.comparisons.iter().find(|c| c.id == id).cloned() {
+                    self.open_comparison(c, window, cx);
                 }
             }
             Run::SearchProject => self.open_search(window, cx),

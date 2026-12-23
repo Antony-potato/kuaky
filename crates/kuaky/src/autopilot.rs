@@ -171,12 +171,14 @@ impl ProjectView {
             target: MentionTarget::Pr { number: p.number, branch: p.head_ref_name, base: p.base_ref_name, url: p.url, body: p.body },
         }));
         let list = std::sync::Arc::new(list);
+        let mut open: Vec<(String, Entity<ChatView>)> = Vec::new();
         let mut moved = false;
         for view in self.all_chats() {
             let (uid, workdir, pr) = {
                 let v = view.read(cx);
                 (v.uid.clone(), v.find_place(&self.git.worktrees), v.pr)
             };
+            open.push((uid.clone(), view.clone()));
             let place = self.branch_of(&workdir);
             let watching = pr.is_some_and(|(n, _)| self.watched_prs.get(&n).is_some_and(|w| w.uid == uid));
             view.update(cx, |v, cx| {
@@ -195,6 +197,11 @@ impl ProjectView {
             self.sync_session_prs(cx);
             self.persist(cx);
             cx.notify();
+        }
+        for tab in &self.tabs {
+            if let TabKind::Compare(v) = &tab.kind {
+                v.update(cx, |v, cx| v.set_chats(&open, cx));
+            }
         }
     }
 

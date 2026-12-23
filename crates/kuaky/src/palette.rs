@@ -47,6 +47,9 @@ pub enum Run {
     Project(PathBuf),
     File(PathBuf),
     NewSession(Harness),
+    Compare,
+    /// Volver a una comparación ya hecha.
+    OpenComparison(String),
     Panel(SidePanel),
     SettleCurrent,
     SnoozeCurrent,

@@ -46,6 +46,7 @@ impl ProjectView {
             TabKind::Review(r) => label("list-checks", r.read(cx).title.clone()),
             TabKind::Pr(v) => label("git-pull-request", format!("PR #{}", v.read(cx).number).into()),
             TabKind::Canvas(v) => label("shapes", v.read(cx).title()),
+            TabKind::Compare(v) => label("columns-3", v.read(cx).title()),
             TabKind::Preview(v) => label("globe", v.read(cx).title()),
             TabKind::Terminal { .. } | TabKind::Chat { .. } => label("terminal", "Session".into()),
         }
