@@ -218,6 +218,7 @@ pub fn organizer_tools() -> Value {
                             settle: mark as done (stays open, folded away). snooze: hide it for `hours`. wake: undo settle or snooze. \
                             close / reopen. pin / unpin its goal. rename_goal: new `name` for its goal. \
                             move: put it under another `goal`, by name (a new name creates it). \
+                            section: put it in the sidebar section `name` (a new name creates it), or out of any without `name`. \
                             Sessions that are working or waiting for the user can't be settled, snoozed or closed.",
             "inputSchema": {
                 "type": "object",
@@ -230,7 +231,7 @@ pub fn organizer_tools() -> Value {
                                 "session": { "type": "string", "description": "Id from list_sessions." },
                                 "action": {
                                     "type": "string",
-                                    "enum": ["settle", "snooze", "wake", "close", "reopen", "pin", "unpin", "rename_goal", "move"]
+                                    "enum": ["settle", "snooze", "wake", "close", "reopen", "pin", "unpin", "rename_goal", "move", "section"]
                                 },
                                 "hours": { "type": "number" },
                                 "name": { "type": "string" },

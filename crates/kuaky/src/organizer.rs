@@ -230,6 +230,10 @@ impl ProjectView {
         let name = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let branch = self.git.branch.as_ref().map(|b| format!(", folder on branch {b}")).unwrap_or_default();
         let mut out = vec![format!("# {name} ({}{branch})", self.root.display())];
+        if !self.sections.list.is_empty() {
+            let names: Vec<String> = self.sections.list.iter().map(|s| format!("\"{}\"", s.name)).collect();
+            out.push(format!("Sections of the sidebar: {}", names.join(", ")));
+        }
         let before = out.len();
         for tab in &self.tabs {
             if let Some(info) = self.session_info(tab, now, cx) {
@@ -286,6 +290,9 @@ impl ProjectView {
                 let step = line.current().map(|s| format!(", now: {}", short(&s.title, 80))).unwrap_or_default();
                 parts.push(format!("{} of {} steps done{step}", line.done_count(), line.stations.len()));
             }
+        }
+        if let Some(k) = self.custom_section_of(&info.uid) {
+            parts.push(format!("section \"{}\"", self.sections.list[k].name));
         }
         if let Some(by) = self.lines.session(&info.uid).and_then(|s| s.opened_by.as_ref()) {
             parts.push(format!("opened by `{by}`"));
@@ -445,6 +452,11 @@ impl ProjectView {
                 self.move_session_to(&uid, &target, cx);
                 steps.push(vec![UndoStep::Move { uid, line: Box::new(old) }]);
                 Ok(format!("Moved \"{title}\" under \"{name}\"."))
+            }
+            "section" => {
+                let (where_to, step) = self.organize_section(&uid, text(action, "name")).map_err(|e| format!("\"{title}\": {e}"))?;
+                steps.push(step);
+                Ok(format!("Moved \"{title}\" {where_to}."))
             }
             other => Err(format!("Unknown action `{other}`.")),
         }

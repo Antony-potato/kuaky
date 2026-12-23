@@ -98,6 +98,9 @@ while True:
                 {"session": find("Send invoices"), "action": "rename_goal", "name": "Invoices by email"},
                 {"session": find("Why is the build"), "action": "move", "goal": "Developer tools"},
                 {"session": find("Send invoices"), "action": "pin"},
+                {"session": find("Send invoices"), "action": "section", "name": "Billing"},
+                {"session": find("Why is the build"), "action": "section", "name": "bug fixes"},
+                {"session": find("Write the reconnect"), "action": "section"},
                 {"session": "nope", "action": "settle"},
             ]
             say(s, f"**organize** →\n{mcp.call('organize_sessions', {'changes': changes})}\n\n")

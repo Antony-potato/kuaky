@@ -59,6 +59,9 @@ pub enum Run {
     Browser,
     Map,
     Organizer,
+    /// Chat nuevo en una sección propia (id).
+    NewInSection(String),
+    NewSection,
     ToggleSidebar,
     ToggleRight,
     OpenFolder,

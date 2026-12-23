@@ -158,6 +158,7 @@ impl ProjectView {
         let query = self.session_search.read(cx).value().trim().to_lowercase();
         let mut shown: Vec<(usize, SessionInfo, jiff::Timestamp)> = Vec::new();
         let mut shelved: [Vec<usize>; 2] = Default::default();
+        let mut above = false;
         for (i, tab) in self.tabs.iter().enumerate() {
             let Some(info) = self.session_info(tab, now, cx) else { continue };
             if !self.session_matches(tab, &info, &query, today, &tz, cx) {
@@ -166,12 +167,14 @@ impl ProjectView {
             match self.section_of(&info.uid, info.badge) {
                 triage::Section::Snoozed => shelved[0].push(i),
                 triage::Section::Settled => shelved[1].push(i),
+                // Las de una sección propia ya salen arriba.
+                _ if self.custom_section_of(&info.uid).is_some() => above = true,
                 _ => shown.push((i, info, self.session_last_active(tab, cx))),
             }
         }
         if shown.is_empty() && shelved.iter().all(Vec::is_empty) {
             let filtered = self.session_filter != DateFilter::All || !query.is_empty();
-            return if filtered && self.tabs.iter().any(|t| is_session(&t.kind)) { vec![self.no_matches(cx)] } else { Vec::new() };
+            return if filtered && !above && self.tabs.iter().any(|t| is_session(&t.kind)) { vec![self.no_matches(cx)] } else { Vec::new() };
         }
         let leaves: Vec<Leaf> = shown
             .iter()
@@ -183,16 +186,7 @@ impl ProjectView {
             .collect();
         let goals: Vec<(String, Option<String>)> = self.lines.lines.iter().map(|l| (l.id.clone(), l.parent.clone())).collect();
         let mut roots = build(&leaves, &goals);
-        // Primero lo fijado y lo que te necesita; lo que trabaja no se mueve de lugar entre sí.
-        roots.sort_by_cached_key(|node| {
-            let inside = node.sessions();
-            let has = |badge: SessionBadge| inside.iter().any(|i| shown[*i].1.badge == badge);
-            let pinned = inside.iter().any(|i| leaves[*i].line.as_ref().is_some_and(|l| self.pinned_lines.contains(l)))
-                || matches!(&node.what, What::Goal(id) if self.pinned_lines.contains(id));
-            let working = has(SessionBadge::Working);
-            let latest = inside.iter().map(|i| shown[*i].2).max().filter(|_| !working);
-            (!pinned, !has(SessionBadge::NeedsYou), !working, std::cmp::Reverse(latest))
-        });
+        self.sort_nodes(&mut roots, &shown);
         let mut out = Vec::new();
         for root in &roots {
             // El título sobra cuando la única sesión se llama igual (o la línea aún no tiene nombre).
@@ -206,6 +200,34 @@ impl ProjectView {
             out.extend(self.section_rows(section, rows, !query.is_empty(), now, cx));
         }
         out
+    }
+
+    /// Las sesiones de una sección propia, sin títulos de objetivo: solo cuáles abrió cada una.
+    pub(super) fn section_tree(&self, shown: &[(usize, SessionInfo, jiff::Timestamp)], now: Instant, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let leaves: Vec<Leaf> = shown
+            .iter()
+            .map(|(_, info, _)| Leaf { uid: info.uid.clone(), line: None, opened_by: self.lines.session(&info.uid).and_then(|s| s.opened_by.clone()) })
+            .collect();
+        let mut nodes = build(&leaves, &[]);
+        self.sort_nodes(&mut nodes, shown);
+        let mut out = Vec::new();
+        for (k, node) in nodes.iter().enumerate() {
+            self.push_node(node, &mut vec![k + 1 == nodes.len()], false, shown, now, &mut out, cx);
+        }
+        out
+    }
+
+    /// Primero lo fijado y lo que te necesita; lo que trabaja no se mueve de lugar entre sí.
+    fn sort_nodes(&self, nodes: &mut [Node], shown: &[(usize, SessionInfo, jiff::Timestamp)]) {
+        nodes.sort_by_cached_key(|node| {
+            let inside = node.sessions();
+            let has = |badge: SessionBadge| inside.iter().any(|i| shown[*i].1.badge == badge);
+            let pinned = inside.iter().any(|i| self.lines.line_of(&shown[*i].1.uid).is_some_and(|l| self.pinned_lines.contains(&l.id)))
+                || matches!(&node.what, What::Goal(id) if self.pinned_lines.contains(id));
+            let working = has(SessionBadge::Working);
+            let latest = inside.iter().map(|i| shown[*i].2).max().filter(|_| !working);
+            (!pinned, !has(SessionBadge::NeedsYou), !working, std::cmp::Reverse(latest))
+        });
     }
 
     fn title_repeats(&self, line: &Line, only: &Node, shown: &[(usize, SessionInfo, jiff::Timestamp)]) -> bool {
@@ -332,7 +354,11 @@ impl ProjectView {
             .when(!adding, |d| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
             // Soltar una sesión aquí la pasa a este objetivo.
             .drag_over::<DraggedSession>(|s, _, _, _| s.bg(style::accent_alpha(0.18)))
-            .on_drop(cx.listener(move |this, d: &DraggedSession, _, cx| this.move_session_to(&d.uid, &drop_id, cx)))
+            .on_drop(cx.listener(move |this, d: &DraggedSession, _, cx| {
+                this.sections.put(&d.uid, None);
+                this.move_session_to(&d.uid, &drop_id, cx);
+                this.persist(cx);
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.collapsed_lines.remove(&id) {
                     this.collapsed_lines.insert(id.clone());

@@ -229,6 +229,26 @@ pub struct ProjectState {
     /// Conversación con el organizador.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organizer: Option<SavedSession>,
+    /// Secciones propias de la barra izquierda. `None`: nunca se tocaron, va la de ejemplo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sections: Option<Vec<CustomSection>>,
+}
+
+/// Sección de la barra izquierda que hizo el usuario, con sus chats.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct CustomSection {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folded: bool,
+    /// Agente del último chat que se empezó en ella (clave del agente).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+    /// Sesiones (uid) que se pusieron en ella.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]

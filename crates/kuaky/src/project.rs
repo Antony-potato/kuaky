@@ -54,6 +54,8 @@ pub(crate) use triage::short_age;
 mod compare;
 #[path = "organizer.rs"]
 mod organizer;
+#[path = "sections.rs"]
+mod sections;
 #[path = "session_tree.rs"]
 mod session_tree;
 #[path = "right_panel.rs"]
@@ -533,6 +535,8 @@ pub struct ProjectView {
     session_search: Entity<InputState>,
     sessions_scroll: ScrollHandle,
     organizer: organizer::Organizer,
+    /// Secciones propias, debajo del organizador; se guardan con el proyecto.
+    sections: sections::Sections,
     /// Filtro de fecha en la barra izquierda de sesiones; se guarda con el proyecto.
     session_filter: DateFilter,
     session_filter_menu: bool,
@@ -650,6 +654,12 @@ impl ProjectView {
                 this.snooze_typed(cx);
             }
         });
+        let section_name = cx.new(|cx| InputState::new(window, cx).placeholder("Section name"));
+        let section_sub = cx.subscribe(&section_name, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.save_section(cx);
+            }
+        });
         let lsp = cx.new(|_| crate::lsp::LspStore::new(root.clone()));
         let lsp_sub = cx.subscribe_in(&lsp, window, |this, _, ev: &crate::lsp::LspStoreEvent, window, cx| match ev {
             crate::lsp::LspStoreEvent::OpenLocation { path, line, column } => {
@@ -719,6 +729,7 @@ impl ProjectView {
             session_search,
             sessions_scroll: ScrollHandle::new(),
             organizer: organizer::Organizer::restored(saved.organizer.clone()),
+            sections: sections::Sections::restored(saved.sections.clone(), section_name),
             session_filter: DateFilter::from_key(&saved.session_filter),
             session_filter_menu: false,
             session_filter_pick_day: false,
@@ -749,7 +760,7 @@ impl ProjectView {
             pr_session_closed: None,
             visible: true,
             restoring: true,
-            _subs: vec![sub, graph_sub, layout_sub, session_search_sub, snooze_sub, lsp_sub],
+            _subs: vec![sub, graph_sub, layout_sub, session_search_sub, snooze_sub, section_sub, lsp_sub],
         };
         this._subs.push(actions_sub);
         let actions_obs = cx.observe(&this.actions, |_, _, cx| cx.notify());
@@ -880,6 +891,7 @@ impl ProjectView {
         });
         let key = self.root.to_string_lossy().into_owned();
         let organizer = self.saved_organizer(cx);
+        let sections = Some(self.saved_sections());
         state::update(cx, |s| {
             s.projects.insert(
                 key,
@@ -899,6 +911,7 @@ impl ProjectView {
                     canvas,
                     browser,
                     organizer,
+                    sections,
                 },
             );
         });
@@ -1122,6 +1135,7 @@ impl ProjectView {
             }
         }
         self.lines.set_agent(&uid, next.key(), &format!("{} · chat", next.label()), conversation);
+        self.remember_section_agent(&uid, next);
         self.relay_agent_changed(&uid, next.label(), cx);
         view.update(cx, |v, cx| v.sync_placeholder(window, cx));
         self.persist(cx);
@@ -1375,6 +1389,10 @@ impl ProjectView {
                         "compare-start" => this.demo_compare(true, window, cx),
                         // Objetivos con subramas, para ver el árbol de sesiones.
                         "tree" | "organizer" | "tidy" | "undo" => this.demo_tree(&view, window, cx),
+                        "sections" | "section-edit" => {
+                            this.demo_tree(&view, window, cx);
+                            this.demo_sections(what == "section-edit", window, cx);
+                        }
                         "report" => {
                             let uid = view.read(cx).uid.clone();
                             let args = serde_json::json!({ "agent": "codex", "title": "Write the tests", "task": "[quick] Write the reconnect tests" });
@@ -2374,6 +2392,7 @@ impl ProjectView {
         };
         if let Some(id) = seen_id {
             self.mark_session_seen(id, cx);
+            self.remember_section_visit(id, cx);
         }
         if let Some(handle) = terminal_focus {
             window.focus(&handle, cx);
@@ -3436,8 +3455,10 @@ impl ProjectView {
                     })),
             )
             .child(self.organizer_rail(cx))
+            .children(self.sections_rail(now, cx))
             .child(div().w(px(20.)).h(px(1.)).my_1().bg(style::border()))
-            .children(self.tabs.iter().enumerate().filter(|(_, t)| is_session(&t.kind)).map(|(i, tab)| {
+            // Las de una sección propia están en su ícono.
+            .children(self.tabs.iter().enumerate().filter(|(_, t)| is_session(&t.kind) && !self.listed_in_section(t, now, cx)).map(|(i, tab)| {
                 let (harness, dot, title): (Harness, Hsla, String) = match &tab.kind {
                     TabKind::Terminal { view, harness, custom_name, .. } => {
                         let t = view.read(cx);
@@ -3606,6 +3627,7 @@ impl ProjectView {
                         )
                     }),
             )
+            .when(!showing_archived, |d| d.child(self.custom_sections(now, cx)))
             .child(
                 v_flex()
                     .relative()
@@ -3619,7 +3641,15 @@ impl ProjectView {
                         |d| d.child(div().px_2().text_xs().text_color(style::faint()).child("No open sessions")),
                     )
                     .child(
-                        div().id("open-sessions").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.sessions_scroll).child(
+                        div()
+                            .id("open-sessions")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.sessions_scroll)
+                            // Soltar aquí una sesión la saca de su sección propia.
+                            .on_drop(cx.listener(|this, d: &DraggedSession, _, cx| this.move_to_section(&d.uid, None, cx)))
+                            .child(
                             v_flex().when(showing_archived, |d| d.gap_1()).children(if showing_archived {
                                 self.archived_sessions_list(cx)
                             } else if self.group_by_line {

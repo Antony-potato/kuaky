@@ -38,7 +38,7 @@ impl Section {
     }
 
     /// Empieza plegada (solo título y cuántas hay).
-    fn folds(self) -> bool {
+    pub(super) fn folds(self) -> bool {
         matches!(self, Section::Snoozed | Section::Settled)
     }
 
@@ -60,6 +60,8 @@ impl Section {
 pub(super) enum RowMenu {
     Actions,
     Snooze,
+    /// A qué sección propia pasarla.
+    Section,
 }
 
 /// Lo último que se hizo en la barra, por si fue sin querer.
@@ -80,6 +82,12 @@ pub(super) enum UndoStep {
     Goal { line: String, name: String, named: bool },
     /// Devuelve la sesión a su objetivo, aunque se haya quitado al quedar vacío.
     Move { uid: String, line: Box<crate::lines::Line> },
+    /// La sección propia en la que estaba (`None`: en ninguna).
+    Section { uid: String, section: Option<String> },
+    /// Quita una sección que se creó sola, si quedó vacía.
+    DropSection(String),
+    /// Devuelve a su lugar una sección borrada.
+    RestoreSection { at: usize, section: Box<state::CustomSection> },
 }
 
 const UNDO_FOR: Duration = Duration::from_secs(10);
@@ -143,6 +151,23 @@ fn hours(text: &str) -> Option<i64> {
     (h.is_finite() && h > 0. && h <= 24. * 366.).then(|| (h * 3600.).round().max(60.) as i64)
 }
 
+/// Una opción de los menús de la barra.
+pub(super) fn menu_item(id: impl Into<ElementId>, icon: &'static str, text: SharedString) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .gap_2()
+        .px_2()
+        .py_1()
+        .items_center()
+        .rounded_md()
+        .text_xs()
+        .cursor_pointer()
+        .text_color(style::muted())
+        .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
+        .child(icons::ui(icon, px(12.), style::faint()))
+        .child(text)
+}
+
 impl ProjectView {
     // ── Posponer, terminar, cerrar ─────────────────────────────────────
 
@@ -196,7 +221,7 @@ impl ProjectView {
         !due.is_empty()
     }
 
-    fn shelf_changed(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn shelf_changed(&mut self, cx: &mut Context<Self>) {
         self.row_menu = None;
         self.persist(cx);
         cx.notify();
@@ -265,6 +290,9 @@ impl ProjectView {
                     }
                     self.move_session_to(&uid, &id, cx);
                 }
+                UndoStep::Section { uid, section } => self.sections.put(&uid, section.as_deref()),
+                UndoStep::DropSection(id) => self.sections.list.retain(|s| s.id != id || !s.sessions.is_empty()),
+                UndoStep::RestoreSection { at, section } => self.sections.restore(at, *section),
             }
         }
         self.shelf_changed(cx);
@@ -355,6 +383,10 @@ impl ProjectView {
         out.push(Entry::action("terminal", "New terminal", key("⌘T", "Ctrl+Shift+T"), Run::NewTerminal));
         out.push(Entry::action("search", "Search in project", key("⌘⇧F", "Ctrl+Shift+F"), Run::SearchProject));
         out.push(Entry::action("list-tree", "Open the organizer", "", Run::Organizer));
+        out.extend(self.sections.list.iter().map(|s| {
+            Entry::action(sections::icon_of(s), &format!("New chat in {}", s.name), "", Run::NewInSection(s.id.clone()))
+        }));
+        out.push(Entry::action("plus", "New section…", "", Run::NewSection));
         out.push(Entry::action("route", "Open the map", "", Run::Map));
         out.push(Entry::action("globe", "Browser", key("⌘⇧B", "Ctrl+Shift+B"), Run::Browser));
         out.push(Entry::action("panel-left", "Toggle sidebar", key("⌘B", "Ctrl+B"), Run::ToggleSidebar));
@@ -404,6 +436,12 @@ impl ProjectView {
             Run::Browser => self.open_browser(window, cx),
             Run::Map => self.open_board(None, window, cx),
             Run::Organizer => self.open_organizer(window, cx),
+            Run::NewInSection(id) => self.new_in_section(&id, window, cx),
+            Run::NewSection => {
+                self.left_collapsed = false;
+                self.sessions_archived_view = false;
+                self.edit_section(None, window, cx);
+            }
             Run::ToggleSidebar => self.toggle_sidebar(cx),
             _ => {}
         }
@@ -562,18 +600,23 @@ impl ProjectView {
         let today = jiff::Zoned::now().date();
         let query = self.session_search.read(cx).value().trim().to_lowercase();
         let mut groups: Vec<Vec<usize>> = vec![Vec::new(); Section::ALL.len()];
+        let mut above = false;
         for (i, tab) in self.tabs.iter().enumerate() {
             let Some(info) = self.session_info(tab, now, cx) else { continue };
             if !self.session_matches(tab, &info, &query, today, &tz, cx) {
                 continue;
             }
             let section = self.section_of(&info.uid, info.badge);
+            if !section.folds() && self.custom_section_of(&info.uid).is_some() {
+                above = true;
+                continue;
+            }
             let k = Section::ALL.iter().position(|s| *s == section).unwrap_or(0);
             groups[k].push(i);
         }
         if groups.iter().all(Vec::is_empty) {
             let filtered = self.session_filter != DateFilter::All || !query.is_empty() || self.line_filter.is_some();
-            return match filtered && self.tabs.iter().any(|t| is_session(&t.kind)) {
+            return match filtered && !above && self.tabs.iter().any(|t| is_session(&t.kind)) {
                 true => vec![self.no_matches(cx)],
                 false => Vec::new(),
             };
@@ -755,21 +798,6 @@ impl ProjectView {
         let section = self.section_of(&info.uid, info.badge);
         let line = self.lines.line_of(&info.uid).map(|l| l.id.clone());
         let pinned = line.as_ref().is_some_and(|l| self.pinned_lines.contains(l));
-        let item = |id: &'static str, icon: &'static str, text: SharedString| {
-            h_flex()
-                .id(id)
-                .gap_2()
-                .px_2()
-                .py_1()
-                .items_center()
-                .rounded_md()
-                .text_xs()
-                .cursor_pointer()
-                .text_color(style::muted())
-                .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-                .child(icons::ui(icon, px(12.), style::faint()))
-                .child(text)
-        };
         let body = v_flex()
             .id("session-row-menu")
             .occlude()
@@ -795,7 +823,7 @@ impl ProjectView {
                 .child(div().px_2().py_1().text_xs().text_color(style::faint()).child("Snooze for"))
                 .children(options.into_iter().map(|(label, until)| {
                     let uid = info.uid.clone();
-                    item(label, "clock", label.into()).on_click(cx.listener(move |this, _, _, cx| {
+                    menu_item(label, "clock", label.into()).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.snooze(&uid, until, cx);
                     }))
@@ -803,51 +831,61 @@ impl ProjectView {
                 .child(div().px_1().pt_1().child(Input::new(&self.snooze_hours)))
                 .into_any_element();
         }
+        if menu == RowMenu::Section {
+            return body.children(self.section_choices(&info.uid, cx)).into_any_element();
+        }
         let shelved = matches!(section, Section::Snoozed | Section::Settled);
         let busy = matches!(info.badge, SessionBadge::Working | SessionBadge::NeedsYou);
         let (settle_uid, wake_uid) = (info.uid.clone(), info.uid.clone());
         body.when(!shelved && !busy, |d| {
-            d.child(item("row-settle", "circle-check", "Settle".into()).on_click(cx.listener(move |this, _, _, cx| {
+            d.child(menu_item("row-settle", "circle-check", "Settle".into()).on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.settle(&settle_uid, cx);
             })))
         })
         .when(shelved, |d| {
             let text = if section == Section::Snoozed { "Wake now" } else { "Un-settle" };
-            d.child(item("row-wake", "undo-2", text.into()).on_click(cx.listener(move |this, _, _, cx| {
+            d.child(menu_item("row-wake", "undo-2", text.into()).on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.unshelve(&wake_uid, cx);
             })))
         })
-        .child(item("row-snooze", "clock", "Snooze…".into()).on_click(cx.listener(move |this, _, _, cx| {
+        .child(menu_item("row-snooze", "clock", "Snooze…".into()).on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             this.row_menu = Some((tab_id, RowMenu::Snooze));
             cx.notify();
         })))
+        .when(!self.sections.list.is_empty(), |d| {
+            d.child(menu_item("row-section", "folder", "Move to section…".into()).on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.row_menu = Some((tab_id, RowMenu::Section));
+                cx.notify();
+            })))
+        })
         .when_some(line, |d, line| {
             let map = line.clone();
-            d.child(item("row-pin", "pin", if pinned { "Unpin".into() } else { "Pin to top".into() }).on_click(cx.listener(move |this, _, _, cx| {
+            d.child(menu_item("row-pin", "pin", if pinned { "Unpin".into() } else { "Pin to top".into() }).on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 if !this.pinned_lines.remove(&line) {
                     this.pinned_lines.insert(line.clone());
                 }
                 this.shelf_changed(cx);
             })))
-            .child(item("row-map", "route", "Open on the map".into()).on_click(cx.listener(move |this, _, window, cx| {
+            .child(menu_item("row-map", "route", "Open on the map".into()).on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.row_menu = None;
                 this.open_board(Some(map.clone()), window, cx);
             })))
         })
         .when(info.can_rename, |d| {
-            d.child(item("row-rename", "pencil", "Rename…".into()).on_click(cx.listener(move |this, _, window, cx| {
+            d.child(menu_item("row-rename", "pencil", "Rename…".into()).on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 this.row_menu = None;
                 this.open_rename_modal(tab_id, window, cx);
             })))
         })
         .child(div().my_1().h(px(1.)).bg(style::border()))
-        .child(item("row-close", "x", "Close".into()).on_click(cx.listener(move |this, _, window, cx| {
+        .child(menu_item("row-close", "x", "Close".into()).on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             this.close_session(tab_id, window, cx);
         })))
