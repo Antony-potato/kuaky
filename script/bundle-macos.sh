@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Crea target/release/bundle/kuaky.app (y el ícono .icns si falta).
-# Uso: script/bundle-macos.sh [--install]   (--install copia la app a ~/Applications)
+# Uso: script/bundle-macos.sh [--install]
+#   --install la copia a ~/Applications y, si ya está ahí, también a /Applications.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -50,12 +51,38 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 # Firma local (ad-hoc): suficiente para abrirla en esta Mac.
-codesign --force --deep --sign - "$APP" >/dev/null
+if [[ "${1:-}" == "--install" ]]; then
+  # Sin certificado, macOS reconoce la app por el hash de esa compilación y en cada
+  # versión vuelve a pedir los permisos (Escritorio, Documentos…). En las que se
+  # instalan aquí se le dice que la reconozca por su identificador. Las que se
+  # publican no lo llevan: cualquier app podría firmarse con el mismo.
+  codesign --force --deep --sign - --requirements '=designated => identifier "dev.kuaky.app"' "$APP" 2>/dev/null
+else
+  codesign --force --deep --sign - "$APP" 2>/dev/null
+fi
+codesign --verify --deep --strict "$APP"
 echo "✓ $APP"
+
+# Cambia la app de la carpeta $1. La anterior se aparta sin cambiarle el nombre: si
+# está abierta sigue corriendo desde ahí, y macOS la muestra con el nombre de su carpeta.
+install_in() {
+  local dest="$1/kuaky.app" staged="$1/.kuaky-update.app"
+  local before="$HOME/Library/Caches/kuaky/previous$1"
+  rm -rf "$staged"
+  ditto "$APP" "$staged"
+  if [[ -e "$dest" ]]; then
+    rm -rf "$before"
+    mkdir -p "$before"
+    mv "$dest" "$before/kuaky.app"
+  fi
+  mv "$staged" "$dest"
+  echo "✓ Instalada en $dest"
+}
 
 if [[ "${1:-}" == "--install" ]]; then
   mkdir -p "$HOME/Applications"
-  rm -rf "$HOME/Applications/kuaky.app"
-  cp -R "$APP" "$HOME/Applications/kuaky.app"
-  echo "✓ Instalada en ~/Applications/kuaky.app"
+  install_in "$HOME/Applications"
+  if [[ -d /Applications/kuaky.app ]]; then
+    install_in /Applications
+  fi
 fi
