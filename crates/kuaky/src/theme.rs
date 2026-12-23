@@ -16,6 +16,7 @@
 //! `<config>/kuaky/themes/*.json`, que gana si repite un nombre.
 
 use crate::state;
+use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::{Theme, ThemeConfig, ThemeMode, ThemeRegistry};
 use gpui_kit::{App, Global, Rgba, SharedString, Window};
 use serde::Deserialize;
@@ -275,26 +276,26 @@ const KIT_MAP: &[(&str, &str, f32)] = &[
     ("popover.background", "surface", 1.),
     ("popover.foreground", "text", 1.),
     ("input.border", "border", 1.),
-    ("ring", "accent", 1.),
-    ("caret", "accent", 1.),
-    ("selection.background", "accent", 0.3),
-    ("link.foreground", "accent", 1.),
-    ("link.hover.foreground", "accent", 1.),
-    ("link.active.foreground", "accent", 1.),
+    ("ring", "text.muted", 0.5),
+    ("caret", "text", 1.),
+    ("selection.background", "text.muted", 0.3),
+    ("link.foreground", "status.info", 1.),
+    ("link.hover.foreground", "status.info", 1.),
+    ("link.active.foreground", "status.info", 1.),
     ("list.background", "background", 1.),
     ("list.even.background", "background", 1.),
     ("list.head.background", "surface", 1.),
     ("list.hover.background", "surface.hover", 1.),
-    ("list.active.background", "accent", 0.15),
-    ("list.active.border", "accent", 1.),
-    ("list.highlight.foreground", "accent", 1.),
+    ("list.active.background", "text", 0.08),
+    ("list.active.border", "border", 1.),
+    ("list.highlight.foreground", "text", 1.),
     ("table.background", "background", 1.),
     ("table.even.background", "background", 1.),
     ("table.head.background", "surface", 1.),
     ("table.head.foreground", "text.muted", 1.),
     ("table.hover.background", "surface.hover", 1.),
-    ("table.active.background", "accent", 0.15),
-    ("table.active.border", "accent", 1.),
+    ("table.active.background", "text", 0.08),
+    ("table.active.border", "border", 1.),
     ("table.row.border", "border", 1.),
     ("title_bar.background", "surface", 1.),
     ("title_bar.border", "border", 1.),
@@ -324,12 +325,12 @@ const KIT_MAP: &[(&str, &str, f32)] = &[
     ("warning.foreground", "background", 1.),
     ("info.background", "status.info", 1.),
     ("info.foreground", "background", 1.),
-    ("drag_border", "accent", 1.),
-    ("drop_target.background", "accent", 0.25),
+    ("drag_border", "text.muted", 1.),
+    ("drop_target.background", "text", 0.12),
     ("window.border", "border", 1.),
     ("skeleton.background", "surface", 1.),
-    ("progress_bar.background", "accent", 1.),
-    ("slider.bar.background", "accent", 1.),
+    ("progress_bar.background", "text.muted", 1.),
+    ("slider.bar.background", "text.muted", 1.),
     ("slider.thumb.background", "text", 1.),
     ("switch.background", "border", 1.),
     ("group_box.background", "surface", 1.),
@@ -543,6 +544,9 @@ pub fn apply(window: Option<&Window>, cx: &mut App) {
         } else {
             t.light_theme = kit;
         }
+        // Un tema sin colores de sintaxis propios usa los de su modo; si no, los oscuros
+        // se quedaban con los del claro (azul marino sobre negro).
+        t.highlight_theme = if dark { HighlightTheme::default_dark() } else { HighlightTheme::default_light() };
     }
     Theme::change(mode, None, cx);
 }

@@ -94,7 +94,7 @@ impl Render for QuickOpen {
             .shadow_lg()
             .overflow_hidden()
             .capture_key_down(cx.listener(Self::on_key))
-            .child(div().p_2().border_b_1().border_color(style::border()).child(Input::new(&self.input)))
+            .child(div().p_2().border_b_1().border_color(style::border()).child(Input::new(&self.input).appearance(false)))
             .child(
                 div().id("quick-open-results").flex_1().overflow_y_scroll().p_1().children(
                     self.results.iter().enumerate().map(|(row, (i, hits))| {
@@ -114,7 +114,7 @@ impl Render for QuickOpen {
                             .rounded_md()
                             .text_sm()
                             .cursor_pointer()
-                            .when(row == self.selected, |d| d.bg(style::soft(style::accent(), 0.14)))
+                            .when(row == self.selected, |d| d.bg(style::panel_hover()))
                             .hover(|d| d.bg(style::panel_hover()))
                             .child(highlighted(&file, &file_hits))
                             .child(div().truncate().text_xs().text_color(style::faint()).child(dir))
@@ -128,15 +128,15 @@ impl Render for QuickOpen {
 
 /// Nombre con las letras que coinciden resaltadas.
 fn highlighted(text: &str, hits: &[usize]) -> StyledText {
-    let accent: Hsla = style::accent().into();
+    let hit: Hsla = style::info().into();
     let ranges = hits
         .iter()
         .filter_map(|&h| text.get(h..).and_then(|rest| rest.chars().next()).map(|c| h..h + c.len_utf8()))
-        .map(|r| (r, HighlightStyle { color: Some(accent), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() }));
+        .map(|r| (r, HighlightStyle { color: Some(hit), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() }));
     StyledText::new(text.to_string()).with_highlights(ranges)
 }
 
-fn list_files(root: &std::path::Path) -> Vec<String> {
+pub fn list_files(root: &std::path::Path) -> Vec<String> {
     let mut files: Vec<String> = ignore::WalkBuilder::new(root)
         .hidden(false)
         .filter_entry(|e| e.file_name() != ".git")

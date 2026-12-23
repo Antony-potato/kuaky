@@ -312,13 +312,15 @@ impl SettingsView {
                     .when(selected, |d| d.bg(style::panel_hover()).text_color(style::text()))
                     .when(!selected, |d| d.text_color(style::muted()))
                     .hover(|d| d.bg(style::panel_hover()))
-                    .child(icons::ui(sec.icon(), px(14.), if selected { style::accent() } else { style::muted() }))
+                    .child(icons::ui(sec.icon(), px(14.), if selected { style::text() } else { style::muted() }))
                     .child(sec.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.section = sec;
                         cx.notify();
                     }))
             }))
+            .child(div().flex_1())
+            .child(div().px_2().py_1().text_xs().text_color(style::faint()).child(concat!("kuaky ", env!("CARGO_PKG_VERSION"))))
     }
 
     fn toggle_panel(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -421,8 +423,8 @@ impl SettingsView {
                             .text_sm()
                             .cursor_pointer()
                             .border_1()
-                            .border_color(if selected { style::accent().into() } else { style::border() })
-                            .text_color(if selected { style::accent() } else { style::muted() })
+                            .border_color(if selected { style::muted().into() } else { style::border() })
+                            .text_color(if selected { style::text() } else { style::muted() })
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.merge_method = key.to_string();
@@ -484,8 +486,8 @@ impl SettingsView {
                     .text_sm()
                     .cursor_pointer()
                     .border_1()
-                    .border_color(if mode == key { style::accent().into() } else { style::border() })
-                    .text_color(if mode == key { style::accent() } else { style::muted() })
+                    .border_color(if mode == key { style::muted().into() } else { style::border() })
+                    .text_color(if mode == key { style::text() } else { style::muted() })
                     .child(label)
                     .on_click(cx.listener(move |this, _, window, cx| this.set_theme_mode(key, window, cx)))
             })))
@@ -507,7 +509,7 @@ impl SettingsView {
             .items_center()
             .rounded_md()
             .border_1()
-            .border_color(if selected { style::accent().into() } else { style::border() })
+            .border_color(if selected { style::muted().into() } else { style::border() })
             .bg(style::bg())
             .cursor_pointer()
             .hover(|d| d.bg(style::panel_hover()))
@@ -521,7 +523,7 @@ impl SettingsView {
                             .gap_2()
                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(c.name.clone()))
                             .when(c.custom, |d| d.child(div().text_xs().text_color(style::faint()).child("custom")))
-                            .when(c.live, |d| d.child(div().text_xs().text_color(style::accent()).child("in use"))),
+                            .when(c.live, |d| d.child(div().text_xs().text_color(style::text()).child("in use"))),
                     )
                     .child(div().text_xs().text_color(style::faint()).whitespace_normal().child(c.about.clone())),
             )
@@ -559,7 +561,7 @@ impl Render for SettingsView {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(icons::ui("settings", px(16.), style::accent()))
+                            .child(icons::ui("settings", px(16.), style::text()))
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Settings")),
                     )
                     .child(
@@ -649,7 +651,7 @@ impl Render for SettingsView {
                                                             .text_xs()
                                                             .cursor_pointer()
                                                             .hover(|d| d.bg(style::panel_hover()))
-                                                            .child(icons::ui("download", px(12.), style::accent()))
+                                                            .child(icons::ui("download", px(12.), style::text()))
                                                             .child(if install_command(harness).is_some() { "Install" } else { "Download" })
                                                             .on_click(cx.listener(move |this, _, _, cx| this.install(harness, cx))),
                                                     ))
@@ -671,7 +673,7 @@ impl Render for SettingsView {
                                                                     .flex()
                                                                     .when(on, |d| d.justify_end())
                                                                     .bg(if on {
-                                                                        style::soft(style::accent(), 0.85)
+                                                                        style::soft(style::text(), 0.85)
                                                                     } else {
                                                                         style::soft(style::faint(), 0.5)
                                                                     })
