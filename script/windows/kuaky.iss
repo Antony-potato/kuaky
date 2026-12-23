@@ -28,9 +28,10 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-; Las actualizaciones corren este instalador con /SILENT: cierra kuaky y la vuelve a abrir.
-CloseApplications=yes
-RestartApplications=yes
+; `force`: los agentes abren `kuaky.exe mcp`, que no tiene ventana y no se puede cerrar por las
+; buenas; sin esto, con un chat abierto no se reemplazaba nada.
+CloseApplications=force
+RestartApplications=no
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -45,3 +46,12 @@ Name: "{userdesktop}\kuaky"; Filename: "{app}\kuaky.exe"; IconFilename: "{app}\k
 
 [Run]
 Filename: "{app}\kuaky.exe"; Description: "{cm:LaunchProgram,kuaky}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\kuaky.exe"; Flags: nowait; Check: IsUpdate
+
+[Code]
+{ El botón Update de kuaky corre este instalador con /SILENT /RESTARTAPPLICATIONS y se cierra:
+  Windows solo reabre lo que cerró el instalador, así que la abre él. }
+function IsUpdate: Boolean;
+begin
+  Result := WizardSilent and (Pos('/RESTARTAPPLICATIONS', Uppercase(GetCmdTail)) > 0);
+end;

@@ -205,6 +205,7 @@ fn start_install(update: Update, window: &mut Window, cx: &mut App) {
                     .arg("-c")
                     .arg(format!("sleep 1; open -n {}", shell_quote(&target)))
                     .spawn();
+                // En Windows eso lo hace el instalador, por `/RESTARTAPPLICATIONS` (ver `kuaky.iss`).
                 #[cfg(windows)]
                 let _ = std::process::Command::new(&target).args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"]).spawn();
                 #[cfg(not(any(target_os = "macos", windows)))]
