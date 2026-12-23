@@ -197,11 +197,16 @@ fn install(release: &Release, agents: &Path) -> anyhow::Result<()> {
     result
 }
 
-/// `tar` abre también los `.zip` en macOS y Windows.
+/// `tar` abre también los `.zip` en macOS y Windows. Ahí se usa el del sistema: el de Git,
+/// que puede ir antes en el PATH, no abre `.zip` y toma `C:` por otra computadora.
 fn unpack(file: &Path, work: &Path) -> anyhow::Result<PathBuf> {
     let ready = work.join("unpacked");
     std::fs::create_dir_all(&ready)?;
-    run(kuaky_git::command("tar").arg("-xf").arg(file).arg("-C").arg(&ready))?;
+    let tar = match std::env::var_os("SystemRoot").filter(|_| cfg!(windows)) {
+        Some(root) => Path::new(&root).join("System32").join("tar.exe").to_string_lossy().into_owned(),
+        None => "tar".to_string(),
+    };
+    run(kuaky_git::command(&tar).arg("-xf").arg(file).arg("-C").arg(&ready))?;
     Ok(ready)
 }
 

@@ -2802,7 +2802,7 @@ impl ProjectView {
                 status_file = Some(file);
             }
         }
-        let escaped_prompt = format!("'{}'", prompt.replace('\'', "'\\''"));
+        let escaped_prompt = kuaky_git::shell_quote(&prompt);
         let full_cmd = format!("{cmd} {escaped_prompt}");
         let launch = Launch { cwd: self.root.clone(), command: Some(full_cmd), prefill: None, env };
         self.add_terminal(

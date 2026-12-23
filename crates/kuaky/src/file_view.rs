@@ -226,7 +226,7 @@ impl Render for FileView {
                                 d.child(div().text_color(style::warn()).child(label))
                             })
                     })
-                    .when(self.dirty, |d| d.child(div().text_color(style::accent()).child("● unsaved · ⌘S")))
+                    .when(self.dirty, |d| d.child(div().text_color(style::accent()).child(if cfg!(target_os = "macos") { "● unsaved · ⌘S" } else { "● unsaved · Ctrl+S" })))
                     .when_some(self.message.clone().filter(|_| self.editor.is_some()), |d, m| {
                         d.child(div().text_color(style::bad()).child(m))
                     }),

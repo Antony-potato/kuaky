@@ -298,7 +298,7 @@ fn last_step(log: &Path) -> Option<String> {
 /// "Read lib.rs", "Bash cargo test", "Grep TaskWatcher"…: una herramienta en pocas palabras.
 pub fn describe_step(name: &str, input: &Value) -> String {
     let field = |k: &str| input.get(k).and_then(Value::as_str).map(str::to_string);
-    let file = |p: String| p.rsplit('/').next().unwrap_or(&p).to_string();
+    let file = |p: String| crate::chat_view::file_name(&p).to_string();
     let arg = match name {
         "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => field("file_path").or_else(|| field("notebook_path")).map(file),
         "Bash" => field("command").map(|c| c.lines().next().unwrap_or("").to_string()),

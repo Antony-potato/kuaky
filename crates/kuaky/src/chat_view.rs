@@ -2390,12 +2390,12 @@ impl ChatView {
         let mut edits: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         for c in calls.iter().filter(|c| matches!(c.kind.as_deref(), Some("edit" | "delete" | "move"))) {
             if c.diffs.is_empty() {
-                let name = c.locations.first().map(|l| l.path.rsplit('/').next().unwrap_or(&l.path).to_string()).unwrap_or_else(|| "a file".into());
+                let name = c.locations.first().map(|l| file_name(&l.path).to_string()).unwrap_or_else(|| "a file".into());
                 edits.entry(name).or_default();
             }
             for d in &c.diffs {
                 let (a, r) = count_changes(d);
-                let e = edits.entry(d.path.rsplit('/').next().unwrap_or(&d.path).to_string()).or_default();
+                let e = edits.entry(file_name(&d.path).to_string()).or_default();
                 e.0 += a;
                 e.1 += r;
             }
@@ -2577,7 +2577,7 @@ impl ChatView {
             )
             .children(call.diffs.iter().enumerate().map(|(di, d)| {
                 let diff = d.clone();
-                let file = d.path.rsplit('/').next().unwrap_or(&d.path).to_string();
+                let file = file_name(&d.path).to_string();
                 div()
                     .id(("tool-diff", key * 32 + di))
                     .px_3()
@@ -2590,7 +2590,7 @@ impl ChatView {
                     .hover(|d| d.text_color(style::text()))
                     .child(format!("Open diff · {file}"))
                     .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(ChatEvent::OpenDiff { title: format!("± {}", diff.path.rsplit('/').next().unwrap_or("")), patch: unified_patch(&diff) });
+                        cx.emit(ChatEvent::OpenDiff { title: format!("± {}", file_name(&diff.path)), patch: unified_patch(&diff) });
                     }))
             }))
             .when_some(call.output.clone().filter(|o| !o.trim().is_empty()), |d, out| d.child(command_output(&out, call.exit_code, verbose)))
@@ -3162,7 +3162,7 @@ impl Render for ChatView {
                             format!("Start a conversation with {}", self.launch.label)
                         })))
                         .when(!resuming && !self.launch.organizer, |d| {
-                            d.child(div().text_xs().child("Mention files, chats and PRs with @, run agent commands with /, paste images with ⌘V."))
+                            d.child(div().text_xs().child(format!("Mention files, chats and PRs with @, run agent commands with /, paste images with {PASTE_KEY}.")))
                         }),
                 )
             })
@@ -3532,6 +3532,13 @@ fn trailing_mention(text: &str) -> Option<&str> {
     let rest = &text[start + 1..];
     let before_ok = start == 0 || text[..start].ends_with(char::is_whitespace);
     (before_ok && !rest.contains(char::is_whitespace)).then_some(rest)
+}
+
+pub(crate) const PASTE_KEY: &str = if cfg!(target_os = "macos") { "⌘V" } else { "Ctrl+V" };
+
+/// El nombre al final de una ruta escrita por un agente (en Windows usan `\` y `/`).
+pub(crate) fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 /// Los mejores archivos para una consulta: primero por nombre, luego por ruta.

@@ -76,7 +76,7 @@ impl ChatView {
                             .rounded_lg()
                             .cursor_pointer()
                             .hover(|d| d.bg(style::panel_hover()))
-                            .tooltip(|window, cx| Tooltip::new("Attach images (or paste with ⌘V)").build(window, cx))
+                            .tooltip(|window, cx| Tooltip::new(format!("Attach images (or paste with {PASTE_KEY})")).build(window, cx))
                             .child(crate::icons::ui("plus", px(16.), style::muted()))
                             .on_click(cx.listener(|this, _, window, cx| this.pick_images(window, cx))),
                     )
