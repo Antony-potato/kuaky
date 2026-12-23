@@ -46,7 +46,7 @@ mod chat_place;
 mod chat_queue;
 #[path = "chat_mentions.rs"]
 mod chat_mentions;
-pub use chat_mentions::Mentionable;
+pub use chat_mentions::{MentionTarget, Mentionable, chat_token};
 
 actions!(chat, [PrevPrompt, NextPrompt, TogglePromptList, StopTurn, SteerNow]);
 

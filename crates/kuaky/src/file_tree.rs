@@ -145,9 +145,8 @@ impl FileTree {
 impl Render for FileTree {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.visible();
-        div().id("file-tree").size_full().overflow_y_scroll().child(
+        div().id("file-tree").w_full().child(
             v_flex()
-                .py_1()
                 .children(rows.into_iter().enumerate().map(|(i, (last, node))| {
                     let selected = self.selected.as_deref() == Some(node.path.as_path());
                     let expanded = self.expanded.contains(&node.path);
@@ -156,39 +155,40 @@ impl Render for FileTree {
                     let name_color = match change {
                         Some(ChangeKind::Untracked | ChangeKind::Added) => style::good().into(),
                         Some(ChangeKind::Deleted | ChangeKind::Conflicted) => style::bad().into(),
-                        Some(_) => style::soft(style::accent(), 1.0),
-                        None if dir_changed => style::soft(style::accent(), 0.8),
+                        Some(_) => style::soft(style::warn(), 1.0),
+                        None if dir_changed => style::soft(style::warn(), 0.8),
                         None => style::text().into(),
                     };
                     let (icon, icon_color): (&'static str, Hsla) = if node.is_dir {
-                        (if expanded { "folder-open" } else { "folder" }, style::soft(style::accent(), 0.75))
+                        (if expanded { "folder-open" } else { "folder" }, style::soft(style::muted(), 0.75))
                     } else {
                         (file_icon(&node.name), style::muted().into())
                     };
                     let n = node.clone();
                     h_flex()
                         .id(("node", i))
-                        .h(px(24.))
-                        .pl(px(6.))
-                        .pr_2()
+                        .h(px(22.))
+                        .mx_1p5()
+                        .px_1p5()
+                        .rounded_md()
                         .gap_1()
-                        .text_sm()
+                        .text_size(px(12.))
                         .cursor_pointer()
                         .when(selected, |d| d.bg(style::panel_hover()))
                         .hover(|d| d.bg(style::panel_hover()))
-                        .children(tree_guides(&last))
+                        // La raíz no lleva líneas: solo lo que cuelga de una carpeta.
+                        .children(tree_guides(&last[1..]))
                         .child(
                             div().w(px(12.)).flex_none().when(node.is_dir, |d| {
                                 d.child(crate::icons::ui(if expanded { "chevron-down" } else { "chevron-right" }, px(12.), style::faint()))
                             }),
                         )
-                        .child(crate::icons::ui(icon, px(14.), icon_color))
+                        .child(crate::icons::ui(icon, px(13.), icon_color))
                         .child(
                             div()
                                 .flex_1()
                                 .truncate()
                                 .text_color(name_color)
-                                .when(node.is_dir, |d| d.font_weight(FontWeight::MEDIUM))
                                 .child(node.name.clone()),
                         )
                         .when_some(change, |d, c| {
@@ -214,8 +214,8 @@ fn tree_guides(last: &[bool]) -> Vec<AnyElement> {
                 col.when(!last[k], |d| d.child(div().absolute().left(px(X)).top_0().bottom_0().w(px(1.)).bg(line())))
             } else {
                 // Este nodo: ├ (con más hermanos) o └ (último).
-                col.child(div().absolute().left(px(X)).top_0().when(last[k], |d| d.h(px(12.))).when(!last[k], |d| d.bottom_0()).w(px(1.)).bg(line()))
-                    .child(div().absolute().left(px(X)).top(px(12.)).w(px(W - X)).h(px(1.)).bg(line()))
+                col.child(div().absolute().left(px(X)).top_0().when(last[k], |d| d.h(px(11.))).when(!last[k], |d| d.bottom_0()).w(px(1.)).bg(line()))
+                    .child(div().absolute().left(px(X)).top(px(11.)).w(px(W - X)).h(px(1.)).bg(line()))
             }
             .into_any_element()
         })

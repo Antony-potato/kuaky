@@ -94,6 +94,10 @@ impl TaskWatcher {
         TaskWatcher { path, ..Default::default() }
     }
 
+    pub fn transcript(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     #[cfg(test)]
     fn for_file(path: PathBuf) -> TaskWatcher {
         TaskWatcher { path: Some(path), ..Default::default() }
@@ -315,6 +319,27 @@ fn id_str(v: &Value) -> Option<String> {
     v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string()))
 }
 
+/// Carpeta en la que iba una sesión de Claude Code: la última que anotó en su archivo.
+pub fn claude_folder(session_id: &str) -> Option<PathBuf> {
+    last_folder(TaskWatcher::for_claude_session(session_id).transcript()?)
+}
+
+fn last_folder(path: &Path) -> Option<PathBuf> {
+    use std::io::{Read, Seek, SeekFrom};
+    // Las líneas pueden ser largas (salidas de comandos): con esto alcanza de sobra.
+    const TAIL: u64 = 512 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL).read_to_end(&mut bytes).ok()?;
+    String::from_utf8_lossy(&bytes).lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find_map(|v| {
+        // Los subagentes anotan la suya.
+        let own = v.get("isSidechain").and_then(Value::as_bool) != Some(true);
+        v.get("cwd").and_then(Value::as_str).filter(|_| own).map(PathBuf::from)
+    })
+}
+
 fn find_session_file(projects: &Path, session_id: &str) -> Option<PathBuf> {
     if !crate::agent_history::valid_id(session_id) {
         return None;
@@ -327,6 +352,21 @@ fn find_session_file(projects: &Path, session_id: &str) -> Option<PathBuf> {
 mod tests {
     use super::{TaskStatus, TaskWatcher};
     use std::io::Write;
+
+    #[test]
+    fn reads_the_last_folder_of_a_session() {
+        let path = std::env::temp_dir().join(format!("kuaky-folder-{}.jsonl", std::process::id()));
+        let lines = [
+            r#"{"type":"user","cwd":"/p/app"}"#,
+            r#"{"type":"assistant","cwd":"/p/app/.claude/worktrees/fix"}"#,
+            r#"{"type":"assistant","cwd":"/tmp/other","isSidechain":true}"#,
+            r#"{"type":"summary"}"#,
+            r#"{"type":"assi"#,
+        ];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        assert_eq!(super::last_folder(&path), Some("/p/app/.claude/worktrees/fix".into()));
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn follows_task_create_and_update() {

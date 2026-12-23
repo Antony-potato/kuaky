@@ -31,7 +31,7 @@ impl ProjectView {
     }
 
     /// Rama de una carpeta de trabajo (worktree o la carpeta principal).
-    fn branch_of(&self, cwd: &Path) -> Option<String> {
+    pub(super) fn branch_of(&self, cwd: &Path) -> Option<String> {
         let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         let cwd = canon(cwd);
         if let Some(wt) = self.git.worktrees.iter().filter(|w| !w.main).find(|w| canon(&w.path) == cwd) {
@@ -52,7 +52,7 @@ impl ProjectView {
                 TabKind::Chat { view, .. } => {
                     let v = view.read(cx);
                     let mentioned = v.mentioned_prs.iter().rev().find(|n| prs.iter().any(|p| p.number == **n)).copied();
-                    if let Some(n) = mentioned.or_else(|| self.branch_of(&v.launch.cwd).and_then(|b| by_branch(&b))) {
+                    if let Some(n) = mentioned.or_else(|| self.branch_of(&v.workdir).and_then(|b| by_branch(&b))) {
                         map.insert(v.uid.clone(), n);
                     }
                 }
@@ -397,7 +397,7 @@ impl ProjectView {
                 .text_color(if selected { style::text() } else { style::muted() })
                 .when(selected, |d| d.bg(style::panel_hover()))
                 .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-                .child(div().w(px(12.)).flex_none().when(selected, |d| d.child(icons::ui("check", px(11.), style::accent()))))
+                .child(div().w(px(12.)).flex_none().when(selected, |d| d.child(icons::ui("check", px(11.), style::text()))))
                 .child(div().flex_1().min_w_0().truncate().child(text))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -423,8 +423,6 @@ impl ProjectView {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .border_1()
-                    .border_color(style::border())
                     .text_xs()
                     .cursor_pointer()
                     .text_color(if date_active || date_open { style::text() } else { style::muted() })
@@ -526,8 +524,6 @@ impl ProjectView {
                     .px_2()
                     .py_1()
                     .rounded_md()
-                    .border_1()
-                    .border_color(style::border())
                     .text_xs()
                     .cursor_pointer()
                     .text_color(if author_active || author_open { style::text() } else { style::muted() })
@@ -582,7 +578,7 @@ impl ProjectView {
                                                     div()
                                                         .w(px(12.))
                                                         .flex_none()
-                                                        .when(current.is_none(), |d| d.child(icons::ui("check", px(11.), style::accent()))),
+                                                        .when(current.is_none(), |d| d.child(icons::ui("check", px(11.), style::text()))),
                                                 )
                                                 .child("All authors")
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -613,7 +609,7 @@ impl ProjectView {
                                                     div()
                                                         .w(px(12.))
                                                         .flex_none()
-                                                        .when(selected, |d| d.child(icons::ui("check", px(11.), style::accent()))),
+                                                        .when(selected, |d| d.child(icons::ui("check", px(11.), style::text()))),
                                                 )
                                                 .child(div().flex_1().min_w_0().truncate().child(login))
                                                 .child(div().flex_none().text_color(style::faint()).child(count.to_string()))
@@ -643,8 +639,6 @@ impl ProjectView {
                     .flex_none()
                     .p_1()
                     .rounded_md()
-                    .border_1()
-                    .border_color(style::border())
                     .cursor_pointer()
                     .hover(|d| d.bg(style::panel_hover()))
                     .tooltip(|window, cx| Tooltip::new("Refresh PRs").build(window, cx))
@@ -670,7 +664,7 @@ impl ProjectView {
                     div()
                         .id("prs-clear-filters")
                         .cursor_pointer()
-                        .text_color(style::accent())
+                        .text_color(style::text())
                         .hover(|d| d.text_color(style::text()))
                         .child("Clear")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -681,19 +675,17 @@ impl ProjectView {
                 )
                 .into_any_element(),
             Some(Ok(_)) => v_flex()
-                .gap_0p5()
                 .children(filtered.into_iter().map(|pr| self.pr_row(pr, cx)))
                 .into_any_element(),
         };
         div()
             .id("prs")
-            .size_full()
-            .overflow_y_scroll()
+            .w_full()
             .child(
                 v_flex()
-                    .p_2()
+                    .px_1p5()
                     .gap_1()
-                    .child(toolbar)
+                    .when(self.pr_filters_shown || has_filters, |d| d.child(toolbar))
                     .when_some(self.git.pr_action_error.clone(), |d, e| {
                         d.child(div().px_2().py_1().text_xs().text_color(style::bad()).child(e))
                     })
@@ -702,128 +694,128 @@ impl ProjectView {
             .into_any_element()
     }
 
-    /// Fila del panel de PRs: título, botón de sesión (Open / Start) y botón de merge.
-    pub(super) fn pr_row(&self, pr: &PullRequest, cx: &mut Context<Self>) -> AnyElement {
+    /// Un PR en una fila: número, título y estado. Al pasar el mouse salen la sesión y el merge.
+    fn pr_row(&self, pr: &PullRequest, cx: &mut Context<Self>) -> AnyElement {
         let number = pr.number;
         let conflicts = pr.has_conflicts();
         let merging = self.git.pr_merging == Some(number) || self.pending_merges.values().any(|n| *n == number);
         let session = self.session_of_pr(number, cx);
         let menu_open = self.pr_session_menu == Some(number);
-        let review = match pr.review_decision.as_deref() {
-            Some("APPROVED") => Some(("approved", style::good())),
-            Some("CHANGES_REQUESTED") => Some(("changes requested", style::bad())),
-            _ => None,
+        let group: SharedString = format!("pr-{number}").into();
+        let (status, color): (&str, Hsla) = match pr.review_decision.as_deref() {
+            _ if merging => ("Working…", style::text().into()),
+            _ if pr.is_draft => ("Draft", style::faint().into()),
+            _ if conflicts => ("Conflicts", style::warn().into()),
+            Some("CHANGES_REQUESTED") => ("Changes", style::bad().into()),
+            Some("APPROVED") => ("Approved", style::good().into()),
+            _ => ("", style::faint().into()),
         };
-        v_flex()
+        let mut about = vec![format!("#{number} {}", pr.title), pr.head_ref_name.clone()];
+        about.extend((!pr.author.login.is_empty()).then(|| pr.author.login.clone()));
+        about.push(format!("+{} −{}", pr.additions, pr.deletions));
+        let about: SharedString = format!("{}\n{}", about[0], about[1..].join(" · ")).into();
+        let small = |id: (&'static str, usize), icon: &'static str| {
+            div().id(id).flex_none().p_1().rounded_sm().cursor_pointer().hover(|d| d.bg(style::border())).child(icons::ui(icon, px(13.), style::muted()))
+        };
+        let session_button = match session {
+            Some((uid, name)) => {
+                let tip: SharedString = format!("Open session: {}", crate::lines::short(&name, 60)).into();
+                small(("pr-session", number as usize), "message-square")
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.focus_session(&uid, window, cx);
+                    }))
+                    .into_any_element()
+            }
+            None => small(("pr-start-session", number as usize), "plus")
+                .relative()
+                .tooltip(|window, cx| Tooltip::new("Start an agent session with this PR's context").build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.pr_filter_menu = None;
+                    this.pr_session_menu =
+                        if this.pr_session_menu == Some(number) || this.pr_session_just_closed() { None } else { Some(number) };
+                    cx.notify();
+                }))
+                // Pegado a la derecha: la columna es angosta y está al borde de la ventana.
+                .when(menu_open, |d| {
+                    d.child(deferred(div().absolute().top_full().right_0().mt_1().child(self.agent_menu_for_pr(number, cx))).with_priority(1))
+                })
+                .into_any_element(),
+        };
+        let merge = (!merging && !pr.is_draft).then(|| {
+            div()
+                .id(("pr-merge", number as usize))
+                .flex_none()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(if conflicts { style::warn() } else { style::text() })
+                .hover(|d| d.bg(style::border()))
+                .child(if conflicts { "Resolve & merge" } else { "Merge" })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if conflicts {
+                        this.resolve_and_merge(number, window, cx);
+                    } else {
+                        this.merge_pr(number, window, cx);
+                    }
+                }))
+        });
+        h_flex()
             .id(("pr", number as usize))
-            .px_2()
-            .py_1p5()
-            .gap_0p5()
+            .group(group.clone())
+            .relative()
+            .h(px(26.))
+            .px_1p5()
+            .gap_1p5()
+            .items_center()
             .rounded_md()
+            .text_size(px(12.))
             .cursor_pointer()
             .hover(|d| d.bg(style::panel_hover()))
+            .child(div().flex_none().text_color(style::muted()).child(format!("#{number}")))
+            // Los datos salen solo sobre el título: en toda la fila taparían el menú de «+».
             .child(
-                h_flex()
-                    .gap_1p5()
-                    .text_sm()
-                    .child(div().text_color(style::muted()).child(format!("#{number}")))
-                    .child(div().flex_1().min_w_0().truncate().child(pr.title.clone())),
+                div()
+                    .id(("pr-title", number as usize))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(!menu_open, |d| d.tooltip(move |window, cx| Tooltip::new(about.clone()).build(window, cx)))
+                    .child(pr.title.clone()),
             )
+            .when(!status.is_empty(), |d| d.child(div().flex_none().text_color(color).child(status)))
             .child(
                 h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(style::faint())
-                    .child(div().min_w_0().truncate().child(pr.head_ref_name.clone()))
-                    .when(!pr.author.login.is_empty(), |d| d.child(pr.author.login.clone()))
-                    .child(div().text_color(style::good()).child(format!("+{}", pr.additions)))
-                    .child(div().text_color(style::bad()).child(format!("−{}", pr.deletions)))
-                    .when(pr.is_draft, |d| d.child("draft"))
-                    .when_some(review, |d, (t, c)| d.child(div().text_color(c).child(t))),
-            )
-            .child(
-                h_flex()
-                    .mt_0p5()
-                    .gap_2()
+                    .absolute()
+                    .right_1()
+                    .top_0()
+                    .bottom_0()
+                    .pl_2()
+                    .gap_0p5()
                     .items_center()
-                    .child(
-                        div().flex_1().min_w_0().child(match session {
-                            Some((uid, name)) => {
-                                let tip: SharedString = format!("Open session: {}", crate::lines::short(&name, 60)).into();
-                                h_flex()
-                                    .id(("pr-session", number as usize))
-                                    .gap_1()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(style::border())
-                                    .text_xs()
-                                    .text_color(style::text())
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(style::bg()))
-                                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                                    .child(icons::ui("message-square", px(11.), style::accent()))
-                                    .child("Open session")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.focus_session(&uid, window, cx);
-                                    }))
-                                    .into_any_element()
-                            }
-                            None => h_flex()
-                                .id(("pr-start-session", number as usize))
-                                .relative()
-                                .gap_1()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(style::border())
-                                .text_xs()
-                                .text_color(if menu_open { style::text() } else { style::muted() })
-                                .when(menu_open, |d| d.bg(style::bg()))
-                                .cursor_pointer()
-                                .hover(|d| d.bg(style::bg()).text_color(style::text()))
-                                .tooltip(|window, cx| Tooltip::new("Start an agent session with this PR's context").build(window, cx))
-                                .child(icons::ui("plus", px(11.), style::muted()))
-                                .child("Start session…")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.pr_filter_menu = None;
-                                    this.pr_session_menu = if this.pr_session_menu == Some(number) || this.pr_session_just_closed() {
-                                        None
-                                    } else {
-                                        Some(number)
-                                    };
-                                    cx.notify();
-                                }))
-                                .when(menu_open, |d| {
-                                    d.child(
-                                        deferred(div().absolute().top_full().left_0().mt_1().child(self.agent_menu_for_pr(number, cx)))
-                                            .with_priority(1),
-                                    )
-                                })
-                                .into_any_element(),
-                        }),
-                    )
-                    .when(merging, |d| d.child(div().text_xs().text_color(style::accent()).child("Working…")))
-                    .when(!merging && !pr.is_draft, |d| {
-                        d.child(crate::pr_view::merge_button(("pr-merge", number as usize), conflicts, true).on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                if conflicts {
-                                    this.resolve_and_merge(number, window, cx);
-                                } else {
-                                    this.merge_pr(number, window, cx);
-                                }
-                            },
-                        )))
-                    }),
+                    .bg(style::panel_hover())
+                    .when(!menu_open, |d| d.invisible().group_hover(group, |s| s.visible()))
+                    .child(session_button)
+                    .children(merge),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.open_pr(number, window, cx)))
             .into_any_element()
     }
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn demo_prs() -> Vec<PullRequest> {
+    serde_json::from_str(
+        r#"[
+        {"number":214,"title":"Queue edits while offline","author":{"login":"ana"},"headRefName":"feat/queue","baseRefName":"main","additions":804,"deletions":30,"mergeable":"CONFLICTING"},
+        {"number":211,"title":"Docs: sync plan","author":{"login":"leo"},"headRefName":"docs/sync","baseRefName":"main","additions":281,"deletions":23,"reviewDecision":"APPROVED"},
+        {"number":209,"title":"Cache the product search","author":{"login":"ana"},"headRefName":"feat/cache","baseRefName":"main","additions":196,"deletions":35}]"#,
+    )
+    .unwrap_or_default()
 }
 
 /// Prompt inicial para una sesión ligada a un PR (enviado al abrir el chat).

@@ -453,8 +453,10 @@ impl KuakyApp {
     fn memory_chip(&self) -> Option<impl IntoElement> {
         use crate::memory::format;
         let usage = self.memory?;
-        // Más de 1.5 GB solo en kuaky ya es para revisar.
-        let heavy = usage.app > 1536 << 20;
+        // Solo se enseña cuando ya es para revisar: más de 1.5 GB en kuaky.
+        if usage.app <= 1536 << 20 {
+            return None;
+        }
         let tip: SharedString = format!(
             "Memory · kuaky {} · agents and tools {} ({} process{})",
             format(usage.app),
@@ -470,7 +472,7 @@ impl KuakyApp {
                 .py_0p5()
                 .rounded_md()
                 .text_xs()
-                .text_color(if heavy { style::warn() } else { style::faint() })
+                .text_color(style::warn())
                 .hover(|d| d.bg(style::panel_hover()))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .child(format(usage.total())),
@@ -532,7 +534,6 @@ impl KuakyApp {
                             false => d.text_color(style::accent()),
                         })
                         .child("kuaky")
-                        .child(div().text_xs().font_weight(FontWeight::NORMAL).text_color(style::faint()).child(env!("CARGO_PKG_VERSION")))
                         .occlude().on_mouse_down(MouseButton::Left, no_drag)
                         .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx))),
                 )
@@ -578,20 +579,46 @@ impl KuakyApp {
                 .child(div().flex_1())
                 .children(self.memory_chip())
                 .children(crate::updater::title_button(cx))
+                .child(
+                    h_flex()
+                        .id("title-search")
+                        .flex_none()
+                        .px_2()
+                        .py_0p5()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(style::muted())
+                        .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
+                        .tooltip(move |window, cx| Tooltip::new(search_tip.clone()).build(window, cx))
+                        .child(icons::ui("search", px(13.), style::muted()))
+                        .occlude().on_mouse_down(MouseButton::Left, no_drag)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(project) = this.current().cloned() {
+                                project.update(cx, |p, cx| p.open_search_tab(window, cx));
+                            }
+                        })),
+                )
                 .when(has_project, |d| {
+                    let hidden = self.current().is_some_and(|p| !p.read(cx).right_column_shown(cx));
                     d.child(
                         div()
-                            .id("title-search")
+                            .id("toggle-right-column")
                             .p_1()
                             .rounded_md()
                             .cursor_pointer()
                             .hover(|d| d.bg(style::panel_hover()))
-                            .tooltip(move |window, cx| Tooltip::new(search_tip.clone()).build(window, cx))
-                            .child(icons::ui("search", px(15.), style::muted()))
+                            .tooltip(move |window, cx| {
+                                let keys = if cfg!(target_os = "macos") { "⌘⌥B" } else { "Ctrl+Alt+B" };
+                                Tooltip::new(format!("{} right column ({keys})", if hidden { "Show" } else { "Hide" })).build(window, cx)
+                            })
+                            .child(icons::ui("panel-right", px(15.), if hidden { style::faint() } else { style::muted() }))
                             .occlude().on_mouse_down(MouseButton::Left, no_drag)
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(project) = this.current() {
-                                    project.update(cx, |p, cx| p.open_search_tab(window, cx));
+                                    project.update(cx, |p, cx| p.toggle_right_column(cx));
                                 }
                             })),
                     )
@@ -627,9 +654,9 @@ impl KuakyApp {
             t.into()
         };
         let dot = if live.needs_you > 0 {
-            Some(style::bad())
-        } else if live.working > 0 {
             Some(style::accent())
+        } else if live.working > 0 {
+            Some(style::muted())
         } else {
             None
         };
@@ -643,8 +670,6 @@ impl KuakyApp {
             .py_0p5()
             .rounded_md()
             .cursor_pointer()
-            .border_1()
-            .border_color(if active { style::border().into() } else { gpui_kit::transparent_black() })
             .when(active, |d| d.bg(style::panel_hover()))
             .hover(|d| d.bg(style::panel_hover()))
             .tooltip(move |window, cx| Tooltip::new(path_tip.clone()).build(window, cx))
@@ -654,7 +679,6 @@ impl KuakyApp {
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| this.close_project(i, window, cx)),
             )
-            .child(icons::ui("folder", px(13.), if active { style::accent() } else { style::faint() }))
             .child(
                 div()
                     .max_w(px(160.))
@@ -663,7 +687,7 @@ impl KuakyApp {
                     .child(name),
             )
             .when_some(dot, |d, c| d.child(div().size(px(6.)).rounded_full().bg(c)))
-            .when(live.needs_you > 1, |d| d.child(div().text_xs().text_color(style::bad()).child(live.needs_you.to_string())))
+            .when(live.needs_you > 1, |d| d.child(div().text_xs().text_color(style::accent()).child(live.needs_you.to_string())))
             .child(
                 div()
                     .id(("close-project", i))
@@ -755,3 +779,16 @@ impl Render for KuakyApp {
             .child(canvas(|_, _, _| {}, |_, _, _, _| crate::webview::end_frame()).absolute().size_0())
     }
 }
+/// Un clic de verdad en `at`, con el mouse encima antes (capturas de desarrollo).
+#[cfg(feature = "screenshot")]
+pub fn demo_click(at: gpui_kit::Point<gpui_kit::Pixels>, window: &mut Window, cx: &mut App) {
+    use gpui_kit::{Modifiers, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    window.draw(cx).clear(cx);
+    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers: Modifiers::default() }), cx);
+    window.draw(cx).clear(cx);
+    let (button, modifiers, click_count) = (MouseButton::Left, Modifiers::default(), 1);
+    window.dispatch_event(PlatformInput::MouseDown(gpui_kit::MouseDownEvent { button, position: at, modifiers, click_count, first_mouse: false }), cx);
+    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position: at, modifiers, click_count }), cx);
+    window.draw(cx).clear(cx);
+}
+

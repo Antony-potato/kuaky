@@ -152,6 +152,24 @@ impl Repo {
         self.git(&["--no-pager", "diff", "--no-color", "--find-renames", base, "--", &change.path])
     }
 
+    /// Líneas agregadas y quitadas contra HEAD; los archivos nuevos de texto cuentan enteros.
+    pub fn changed_lines(&self, changes: &[Change]) -> (u64, u64) {
+        /// Se pide cada pocos segundos: con muchísimos archivos nuevos no se leen todos.
+        const MAX_NEW: usize = 200;
+        const MAX_BYTES: u64 = 1 << 20;
+        let out = self.git(&["--no-pager", "diff", "--numstat", "--find-renames", "HEAD"]).unwrap_or_default();
+        let (mut added, removed) = parse::numstat_total(&out);
+        for change in changes.iter().filter(|c| c.kind == ChangeKind::Untracked).take(MAX_NEW) {
+            let path = self.root.join(&change.path);
+            let small = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES);
+            // `read_to_string` falla con los binarios: git tampoco les cuenta líneas.
+            if let Some(text) = small.then(|| std::fs::read_to_string(&path).ok()).flatten() {
+                added += text.lines().count() as u64;
+            }
+        }
+        (added, removed)
+    }
+
     /// Todos los cambios del árbol de trabajo contra HEAD.
     pub fn diff_worktree(&self) -> anyhow::Result<String> {
         let mut patch = self.git(&["--no-pager", "diff", "--no-color", "--find-renames", "HEAD"]).unwrap_or_default();
@@ -509,6 +527,8 @@ mod tests {
         let modified = status.iter().find(|c| c.path == "a.txt").unwrap();
         assert_eq!(modified.kind, ChangeKind::Modified);
         assert!(repo.diff_change(modified).unwrap().contains("+tres"));
+
+        assert_eq!(repo.changed_lines(&status), (2, 0), "una línea en a.txt y una en nuevo.txt");
 
         let branch_diff = repo.diff_refs("main", "feature").unwrap();
         assert!(branch_diff.contains("+dos") && !branch_diff.contains("+tres"));

@@ -74,6 +74,11 @@ impl GraphView {
         .detach();
     }
 
+    /// Alto de todas las filas y su desplazamiento (la columna derecha ajusta su espacio con esto).
+    pub fn content(&self) -> (f32, ScrollHandle) {
+        (self.rows.len().max(1) as f32 * ROW_HEIGHT, self.scroll.0.borrow().base_handle.clone())
+    }
+
     fn render_row(&self, index: usize, row: &GraphRow, cx: &mut Context<Self>) -> AnyElement {
         let lane_cols = row.width.clamp(1, 8);
         let graph_w = px(lane_cols as f32 * LANE_WIDTH + 10.);

@@ -152,7 +152,7 @@ fn line_color(c: u32) -> Rgba {
 }
 
 fn amber() -> Rgba {
-    crate::style::warn()
+    crate::style::accent()
 }
 
 /// Un título de terminal que vale como resumen de la tarea (no el nombre del
@@ -288,7 +288,7 @@ impl ProjectView {
             loop {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
                 let Ok(git_job) = this.update(cx, |this, cx| {
-                    let mut changed = false;
+                    let mut changed = this.wake_snoozed(cx);
                     for (uid, watcher) in this.task_watchers.iter_mut() {
                         if let Some(list) = watcher.poll() {
                             this.lines.set_tasks(uid, &list);
@@ -300,6 +300,7 @@ impl ProjectView {
                             changed = true;
                         }
                     }
+                    this.sync_chats(cx);
                     if changed {
                         cx.notify();
                     }
@@ -605,7 +606,7 @@ impl ProjectView {
     }
 
     /// Pasa una sesión a otra línea (arrastrándola en la barra izquierda).
-    fn move_session_to(&mut self, uid: &str, target: &str, cx: &mut Context<Self>) {
+    pub(super) fn move_session_to(&mut self, uid: &str, target: &str, cx: &mut Context<Self>) {
         if self.lines.line_of(uid).is_some_and(|l| l.id == target) {
             return;
         }
@@ -642,6 +643,19 @@ impl ProjectView {
                 }
             }
         }
+    }
+
+    /// Una sesión conectada sigue con otro agente: los avisos lo nombran bien.
+    pub(super) fn relay_agent_changed(&mut self, uid: &str, label: &str, cx: &mut Context<Self>) {
+        for r in &mut self.relays {
+            if r.author == uid {
+                r.author_label = label.to_string();
+            }
+            if r.reviewer == uid {
+                r.reviewer_label = label.to_string();
+            }
+        }
+        self.sync_relay_banners(cx);
     }
 
     pub(super) fn set_relay_auto(&mut self, uid: &str, on: bool, cx: &mut Context<Self>) {
@@ -739,7 +753,7 @@ impl ProjectView {
         } else if mine.iter().any(|(_, t)| t.needs_you) {
             ("needs you", amber().into())
         } else if mine.iter().any(|(_, t)| t.working) {
-            ("working", style::accent().into())
+            ("working", style::muted().into())
         } else if !mine.is_empty() {
             ("idle", style::muted().into())
         } else if line.archived {
@@ -747,348 +761,6 @@ impl ProjectView {
         } else {
             ("paused", style::faint().into())
         }
-    }
-
-    // ── Barra izquierda: sesiones agrupadas por línea ──────────────────
-
-    pub(super) fn grouped_sessions(&self, now: Instant, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let trains = self.trains(cx);
-        let tz = jiff::tz::TimeZone::system();
-        let today = jiff::Zoned::now().date();
-        let query = self.session_search.read(cx).value().trim().to_lowercase();
-        let query_matched: std::collections::HashSet<usize> = (0..self.tabs.len())
-            .filter(|&i| {
-                if query.is_empty() {
-                    return true;
-                }
-                self.tabs.get(i).is_some_and(|tab| match &tab.kind {
-                    TabKind::Terminal { view, custom_name, harness, .. } => {
-                        let v = view.read(cx);
-                        custom_name.as_deref().unwrap_or("").to_lowercase().contains(&query)
-                            || v.auto_title().to_lowercase().contains(&query)
-                            || harness.label().to_lowercase().contains(&query)
-                    }
-                    TabKind::Chat { view, harness } => {
-                        let v = view.read(cx);
-                        v.title.as_deref().unwrap_or("").to_lowercase().contains(&query)
-                            || v.first_prompt().unwrap_or("").to_lowercase().contains(&query)
-                            || harness.label().to_lowercase().contains(&query)
-                    }
-                    _ => false,
-                })
-            })
-            .collect();
-        let allowed: std::collections::HashSet<usize> = (0..self.tabs.len())
-            .filter(|&i| {
-                self.tabs.get(i).is_some_and(|tab| {
-                    super::is_session(&tab.kind)
-                        && (self.session_filter == super::DateFilter::All
-                            || self.session_filter.matches(self.session_last_active(tab, cx), today, &tz))
-                })
-            })
-            .collect();
-        let mut used: Vec<usize> = Vec::new();
-        let mut out: Vec<AnyElement> = Vec::new();
-        // Solo las líneas con sesiones visibles tras el filtro; si una sub-línea queda visible,
-        // sus líneas padre también se muestran como contexto.
-        let entries: Vec<(&Line, usize, Vec<usize>)> = self
-            .lines
-            .ordered(true)
-            .into_iter()
-            .map(|(line, depth)| {
-                let line_matches = !query.is_empty() && line.name.to_lowercase().contains(&query);
-                let tabs: Vec<usize> = self
-                    .line_trains(line, &trains)
-                    .into_iter()
-                    .map(|(_, t)| t.tab)
-                    .filter(|i| allowed.contains(i) && (line_matches || query_matched.contains(i)))
-                    .collect();
-                (line, depth, tabs)
-            })
-            .collect();
-        let mut keep = vec![false; entries.len()];
-        for (idx, (_, _, tabs)) in entries.iter().enumerate() {
-            if !tabs.is_empty() {
-                keep[idx] = true;
-                let mut d = entries[idx].1;
-                let mut p = idx;
-                while d > 0 && p > 0 {
-                    p -= 1;
-                    if entries[p].1 < d {
-                        keep[p] = true;
-                        d = entries[p].1;
-                    }
-                }
-            }
-        }
-        let raw_shown: Vec<(&Line, usize, Vec<usize>)> = entries.into_iter().zip(keep).filter_map(|(e, k)| k.then_some(e)).collect();
-        // Reordenar árboles raíz poniendo primero los fijados (`pinned_lines`) sin romper la jerarquía.
-        let mut pinned_blocks: Vec<Vec<(&Line, usize, Vec<usize>)>> = Vec::new();
-        let mut regular_blocks: Vec<Vec<(&Line, usize, Vec<usize>)>> = Vec::new();
-        let mut idx = 0;
-        while idx < raw_shown.len() {
-            let start = idx;
-            idx += 1;
-            while idx < raw_shown.len() && raw_shown[idx].1 > 0 {
-                idx += 1;
-            }
-            let block: Vec<_> = raw_shown[start..idx].to_vec();
-            if self.pinned_lines.contains(&block[0].0.id) {
-                pinned_blocks.push(block);
-            } else {
-                regular_blocks.push(block);
-            }
-        }
-        let has_pinned = !pinned_blocks.is_empty();
-        let has_regular = !regular_blocks.is_empty();
-        let mut pinned_count_entries = 0usize;
-        let mut shown: Vec<(&Line, usize, Vec<usize>)> = Vec::with_capacity(raw_shown.len());
-        for b in pinned_blocks {
-            pinned_count_entries += b.len();
-            shown.extend(b);
-        }
-        for b in regular_blocks {
-            shown.extend(b);
-        }
-
-        let mut k = 0;
-        while k < shown.len() {
-            if has_pinned && has_regular {
-                if k == 0 {
-                    out.push(div().mt_1().px_2().text_size(px(10.)).text_color(style::faint()).child("PINNED").into_any_element());
-                } else if k == pinned_count_entries {
-                    out.push(div().mt_2().px_2().text_size(px(10.)).text_color(style::faint()).child("RECENT").into_any_element());
-                }
-            }
-            let (line, depth, tabs) = (&shown[k].0, shown[k].1, &shown[k].2);
-            let line = *line;
-            // Sub-líneas visibles directamente debajo de esta línea en el árbol.
-            let sub_end = shown[k + 1..]
-                .iter()
-                .position(|(_, d, _)| *d <= depth)
-                .map(|n| k + 1 + n)
-                .unwrap_or(shown.len());
-            let sub_count = sub_end - (k + 1);
-            let has_subs = sub_count > 0;
-            let collapsed = has_subs && self.collapsed_lines.contains(&line.id);
-            let is_pinned = depth == 0 && self.pinned_lines.contains(&line.id);
-
-            // ¿Le quedan hermanos abajo en el nivel `level`? (├ / │ si sí; └ si es el último)
-            let more_at = |level: usize| shown[k + 1..].iter().take_while(|(_, d, _)| *d >= level).any(|(_, d, _)| *d == level);
-            let guides: Vec<bool> = (1..=depth).map(more_at).collect();
-            let mut block = v_flex();
-            let (state, state_color) = self.line_state(line, &trains);
-            let total = line.stations.len();
-            let done = line.done_count();
-            let id = line.id.clone();
-            let _ = state_color;
-            block = block.child(
-                h_flex()
-                    .id(SharedString::from(format!("line-head-{}", line.id)))
-                    .mt_2()
-                    .px_2()
-                    .gap_1()
-                    .items_center()
-                    .cursor_pointer()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(style::faint())
-                    .hover(|d| d.text_color(style::muted()))
-                    .group(SharedString::from(format!("line-g-{}", line.id)))
-                    .relative()
-                    .when(has_subs, |d| {
-                        let toggle_id = line.id.clone();
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!("line-fold-{}", line.id)))
-                                .flex_none()
-                                .p_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .hover(|d| d.bg(style::panel_hover()))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(if collapsed { "Expand sub-lines" } else { "Collapse sub-lines" }).build(window, cx)
-                                })
-                                .child(icons::ui(if collapsed { "chevron-right" } else { "chevron-down" }, px(11.), style::faint()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !this.collapsed_lines.remove(&toggle_id) {
-                                        this.collapsed_lines.insert(toggle_id.clone());
-                                    }
-                                    this.persist(cx);
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(div().min_w_0().truncate().child(line.name.clone()))
-                    .when(total > 0, |d| d.child(div().flex_none().child(format!("· {done}/{total}"))))
-                    .child(div().flex_1())
-                    .when(depth == 0, |d| {
-                        let pin_id = line.id.clone();
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!("line-pin-{}", line.id)))
-                                .flex_none()
-                                .p_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .when(!is_pinned, |d| d.invisible().group_hover(SharedString::from(format!("line-g-{}", line.id)), |s| s.visible()))
-                                .hover(|d| d.bg(style::panel_hover()))
-                                .tooltip(move |window, cx| Tooltip::new(if is_pinned { "Unpin" } else { "Pin to top" }).build(window, cx))
-                                .child(icons::ui("pin", px(11.), if is_pinned { style::accent() } else { style::muted() }))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !this.pinned_lines.remove(&pin_id) {
-                                        this.pinned_lines.insert(pin_id.clone());
-                                    }
-                                    this.persist(cx);
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    // + al pasar el mouse: otra sesión en esta línea (solo eliges el agente).
-                    .child({
-                        let open = self.new_session_line.as_deref() == Some(line.id.as_str());
-                        let target = line.id.clone();
-                        div()
-                            .id(SharedString::from(format!("line-add-{}", line.id)))
-                            .flex_none()
-                            .p_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .when(!open, |d| d.invisible().group_hover(SharedString::from(format!("line-g-{}", line.id)), |s| s.visible()))
-                            .when(open, |d| d.bg(style::panel_hover()))
-                            .hover(|d| d.bg(style::panel_hover()))
-                            .tooltip(|window, cx| Tooltip::new("New session in this line").build(window, cx))
-                            .child(icons::ui("plus", px(12.), style::muted()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.new_session_menu = false;
-                                this.new_session_branch = false;
-                                this.new_session_line = if open || this.menu_just_closed() { None } else { Some(target.clone()) };
-                                cx.notify();
-                            }))
-                    })
-                    .when(self.new_session_line.as_deref() == Some(line.id.as_str()), |d| {
-                        crate::webview::cover();
-                        d.child(deferred(div().absolute().top_full().right_0().mt_1().child(self.agent_menu(Some(line.id.clone()), cx))).with_priority(1))
-                    })
-                    .tooltip(move |window, cx| Tooltip::new(format!("{state} · open on the map · + adds a session · drop a session here to move it")).build(window, cx))
-                    .drag_over::<super::DraggedSession>(|s, _, _, _| s.bg(style::accent_alpha(0.18)))
-                    .on_drop(cx.listener({
-                        let target = line.id.clone();
-                        move |this, d: &super::DraggedSession, _, cx| this.move_session_to(&d.uid, &target, cx)
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_board(Some(id.clone()), window, cx)))
-                    .into_any_element(),
-            );
-            for &i in tabs {
-                if let Some(row) = self.tabs.get(i).and_then(|tab| self.session_row(i, tab, now, cx)) {
-                    block = block.child(row);
-                    used.push(i);
-                }
-            }
-            out.push(if depth == 0 { block.into_any_element() } else { tree_branch(block, &guides) });
-
-            if collapsed {
-                // Plegadas: marcar sus sesiones como usadas y resumir estado con los colores del punto 1.
-                let (mut working, mut needs_you, mut unseen_done) = (0usize, 0usize, 0usize);
-                for (_, _, sub_tabs) in &shown[k + 1..sub_end] {
-                    for &ti in sub_tabs {
-                        used.push(ti);
-                        if let Some(tab) = self.tabs.get(ti) {
-                            match self.session_badge(tab, now, cx) {
-                                super::SessionBadge::Working => working += 1,
-                                super::SessionBadge::NeedsYou => needs_you += 1,
-                                super::SessionBadge::Done => unseen_done += 1,
-                                super::SessionBadge::Idle => {}
-                            }
-                        }
-                    }
-                }
-                let expand_id = line.id.clone();
-                let mut summary_guides = guides;
-                summary_guides.push(false);
-                let summary = h_flex()
-                    .id(SharedString::from(format!("line-summary-{}", line.id)))
-                    .mt_1()
-                    .px_2()
-                    .py_0p5()
-                    .gap_1()
-                    .items_center()
-                    .flex_wrap()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(style::faint())
-                    .hover(|d| d.bg(style::panel_hover()).text_color(style::muted()))
-                    .child(format!("{sub_count} sub-line{}", if sub_count == 1 { "" } else { "s" }))
-                    .when(working > 0, |d| {
-                        d.child("·")
-                            .child(crate::motion::spinner(SharedString::from(format!("fold-spin-{}", line.id)), style::accent(), px(10.)))
-                            .child(div().text_color(style::accent()).child(format!("{working} working")))
-                    })
-                    .when(needs_you > 0, |d| {
-                        d.child("·")
-                            .child(div().text_color(style::bad()).child(format!("{needs_you} needs you")))
-                    })
-                    .when(unseen_done > 0, |d| {
-                        d.child("·")
-                            .child(div().text_color(style::good()).child(format!("{unseen_done} done")))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.collapsed_lines.remove(&expand_id);
-                        this.persist(cx);
-                        cx.notify();
-                    }));
-                out.push(tree_branch(v_flex().child(summary), &summary_guides));
-                k = sub_end;
-            } else {
-                k += 1;
-            }
-        }
-        let rest: Vec<usize> = (0..self.tabs.len())
-            .filter(|i| !used.contains(i) && allowed.contains(i) && query_matched.contains(i))
-            .collect();
-        if !rest.is_empty() && !used.is_empty() {
-            out.push(div().mt_2().px_2().text_xs().text_color(style::faint()).child("Other").into_any_element());
-        }
-        for i in rest {
-            if let Some(row) = self.tabs.get(i).and_then(|tab| self.session_row(i, tab, now, cx)) {
-                out.push(row);
-            }
-        }
-        if out.is_empty()
-            && (self.session_filter != super::DateFilter::All || !query.is_empty())
-            && self.tabs.iter().any(|t| super::is_session(&t.kind))
-        {
-            out.push(
-                h_flex()
-                    .px_2()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .text_xs()
-                    .text_color(style::faint())
-                    .child("No sessions match this filter.")
-                    .child(
-                        div()
-                            .id("session-filter-reset")
-                            .cursor_pointer()
-                            .text_color(style::accent())
-                            .hover(|d| d.text_color(style::text()))
-                            .child("Show all")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.session_filter = super::DateFilter::All;
-                                this.session_search.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                                this.persist(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element(),
-            );
-        }
-        out
     }
 
     /// Lista de líneas archivadas en la barra izquierda, con apertura directa en un clic.
@@ -1124,7 +796,7 @@ impl ProjectView {
                         div()
                             .id("archived-back-active")
                             .cursor_pointer()
-                            .text_color(style::accent())
+                            .text_color(style::text())
                             .hover(|d| d.text_color(style::text()))
                             .child("Back to active sessions")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1197,7 +869,7 @@ impl ProjectView {
                                     .text_color(style::muted())
                                     .child(line.name.clone()),
                             )
-                            .child(div().flex_none().text_xs().text_color(style::accent()).child("Restore"))
+                            .child(div().flex_none().text_xs().text_color(style::text()).child("Restore"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.lines.set_archived(&id, false);
                                 this.sessions_archived_view = false;
@@ -1214,84 +886,17 @@ impl ProjectView {
             .collect()
     }
 
-    // ── Mini mapa (panel derecho) ───────────────────────────────────────
-
+    // ── Mini mapa (columna derecha) ─────────────────────────────────────
 
     pub(super) fn mini_map(&self, cx: &mut Context<Self>) -> AnyElement {
         let trains = self.trains(cx);
         let lines: Vec<(&Line, usize)> = self.lines.ordered(false).into_iter().filter(|(l, _)| !l.archived).collect();
-        let expanded = self.right_expanded == Some(super::RightExpanded::Map);
-        let collapsed = self.mini_map_collapsed && !expanded;
-        v_flex()
-            .when(collapsed, |d| d.flex_none())
-            .when(!collapsed, |d| d.size_full())
-            .border_t_1()
-            .border_color(style::border())
+        div()
+            .id("mini-map-scroll")
+            .w_full()
             .child(
-                h_flex()
-                    .flex_none()
-                    .px_3()
-                    .py_1()
-                    .gap_1p5()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .id("mini-map-toggle")
-                            .flex_1()
-                            .gap_1()
-                            .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.right_expanded == Some(super::RightExpanded::Map) {
-                                    this.right_expanded = None;
-                                    this.mini_map_collapsed = true;
-                                } else {
-                                    this.mini_map_collapsed = !this.mini_map_collapsed;
-                                }
-                                cx.notify();
-                            }))
-                            .child(icons::ui(if collapsed { "chevron-right" } else { "chevron-down" }, px(12.), style::muted()))
-                            .child(icons::ui("route", px(13.), style::muted()))
-                            .child(div().text_xs().text_color(style::muted()).child(format!("MAP · {}", lines.len()))),
-                    )
-                    .child(
-                        div()
-                            .id("expand-mini-map")
-                            .p_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(style::panel_hover()))
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(if expanded { "Restore split" } else { "Expand map in side panel" }).build(window, cx)
-                            })
-                            .child(icons::ui(if expanded { "arrow-down" } else { "arrow-up" }, px(12.), style::muted()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.mini_map_collapsed = false;
-                                this.right_expanded = if this.right_expanded == Some(super::RightExpanded::Map) {
-                                    None
-                                } else {
-                                    Some(super::RightExpanded::Map)
-                                };
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("open-board")
-                            .p_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(style::panel_hover()))
-                            .tooltip(|window, cx| Tooltip::new("Open full board").build(window, cx))
-                            .child(icons::ui("maximize-2", px(13.), style::muted()))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_board(None, window, cx))),
-                    ),
-            )
-            .when(!collapsed, |d| {
-                d.child(
-                    div().id("mini-map-scroll").flex_1().min_h_0().overflow_y_scroll().child(
                         v_flex()
-                            .px_2()
+                            .px_3()
                             .pb_2()
                             .gap_0p5()
                             .when(lines.is_empty(), |d| {
@@ -1342,9 +947,7 @@ impl ProjectView {
                                         d.child(div().text_size(px(10.)).text_color(style::faint()).truncate().child(current))
                                     })
                             })),
-                    ),
-                )
-            })
+            )
             .into_any_element()
     }
 
@@ -1382,7 +985,7 @@ impl ProjectView {
             .items_center()
             .border_b_1()
             .border_color(style::border())
-            .child(icons::ui("route", px(16.), style::accent()))
+            .child(icons::ui("route", px(16.), style::text()))
             .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Project map"))
             .child(div().text_xs().text_color(style::faint()).child(self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
             .child(div().flex_1())
@@ -2065,7 +1668,7 @@ impl ProjectView {
                                 .px_1p5()
                                 .rounded_sm()
                                 .text_xs()
-                                .text_color(style::accent())
+                                .text_color(style::text())
                                 .cursor_pointer()
                                 .hover(|d| d.bg(style::bg()))
                                 .child(if live.is_some() { "Open" } else { "Resume" })
@@ -2186,7 +1789,7 @@ impl ProjectView {
                                 .min_w_0()
                                 .truncate()
                                 .cursor_pointer()
-                                .hover(|d| d.text_color(style::accent()))
+                                .hover(|d| d.text_color(style::muted()))
                                 .child(name.clone())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.board = None;
@@ -2198,7 +1801,7 @@ impl ProjectView {
                                 .id(SharedString::from(format!("finding-send-{name}")))
                                 .px_1p5()
                                 .rounded_sm()
-                                .text_color(style::accent())
+                                .text_color(style::text())
                                 .cursor_pointer()
                                 .hover(|d| d.bg(style::bg()))
                                 .tooltip(|window, cx| Tooltip::new("Type a request to address these findings in the author's session (not sent)").build(window, cx))
@@ -2454,32 +2057,4 @@ mod tests {
         assert!(!reviewer_is_done("Two problems: the LGTM check in foo() is wrong."));
         assert!(!reviewer_is_done("1. src/a.rs:10 leaks the handle"));
     }
-}
-
-/// Sub-línea en la barra izquierda: su bloque con guías de árbol a la izquierda
-/// (├ o └ hacia su encabezado; │ por los niveles de arriba que siguen).
-fn tree_branch(block: Div, guides: &[bool]) -> AnyElement {
-    const W: f32 = 14.;
-    const X: f32 = 9.;
-    // Altura del medio del encabezado (lleva mt_2).
-    const MID: f32 = 19.;
-    let n = guides.len();
-    // En GPUI lo absoluto se ubica respecto a su padre directo: las guías van
-    // como hijos directos del bloque.
-    let mut lines: Vec<AnyElement> = Vec::new();
-    for (k, &more) in guides.iter().enumerate() {
-        let x = px(W * k as f32 + X);
-        let vertical = || div().absolute().left(x).w(px(1.)).top(px(-4.)).bg(style::faint());
-        if k + 1 < n {
-            // Nivel de arriba: la línea sigue si a ese nivel quedan hermanos abajo.
-            if more {
-                lines.push(vertical().bottom_0().into_any_element());
-            }
-        } else {
-            // Este nivel: ├ si quedan hermanos abajo, └ si es el último.
-            lines.push(if more { vertical().bottom_0() } else { vertical().h(px(MID + 4.)) }.into_any_element());
-            lines.push(div().absolute().top(px(MID)).left(x).w(px(W - X + 6.)).h(px(1.)).bg(style::faint()).into_any_element());
-        }
-    }
-    div().relative().pl(px(W * n as f32)).child(block).children(lines).into_any_element()
 }

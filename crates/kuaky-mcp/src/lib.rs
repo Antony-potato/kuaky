@@ -85,6 +85,7 @@ pub fn tools() -> Value {
                  part of the work to another agent (e.g. \"have Antigravity do the tests while you do the sidebar\"). \
                  Split the work by files so you don't both edit the same ones. The user may limit how many sessions are open \
                  at once (kuaky Settings → Agents); if the limit is reached it says so. \
+                 kuaky sends you a message with its answer when it finishes, so don't wait for it or poll. \
                  Returns the session id for read_session and send_to_session."
             ),
             "inputSchema": {
@@ -124,6 +125,18 @@ pub fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": { "session": session }, "required": ["session"] }
         },
         {
+            "name": "read_thread",
+            "description": "Read earlier turns of this same conversation that were left out when the user switched it to you from another agent. \
+                            Without `turn`: the list of turns. With `turn`: that turn in full.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "turn": { "type": "integer", "description": "Turn number, as shown in the context." },
+                    "offset": { "type": "integer", "description": "Where to continue a long turn." }
+                }
+            }
+        },
+        {
             "name": "draw",
             "description": DRAW,
             "inputSchema": {
@@ -151,7 +164,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "send_to_session",
-            "description": "Send a follow-up message to a session opened with open_session. It is queued if that agent is busy.",
+            "description": "Send a follow-up message to a session opened with open_session. It is queued if that agent is busy. kuaky sends you its answer when it finishes.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "session": session, "message": { "type": "string", "description": "What to tell it." } },
@@ -395,7 +408,7 @@ mod tests {
         assert_eq!(out[0]["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(out[0]["result"]["serverInfo"]["name"], "kuaky");
         let names: Vec<&str> = out[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["open_session", "list_sessions", "read_session", "draw", "artifacts", "preview", "send_to_session"]);
+        assert_eq!(names, ["open_session", "list_sessions", "read_session", "read_thread", "draw", "artifacts", "preview", "send_to_session"]);
         assert_eq!(out[2]["result"]["content"][0]["text"], "opened s1");
         assert_eq!(out[2]["result"]["isError"], false);
         assert_eq!(out[3]["error"]["code"], -32602);

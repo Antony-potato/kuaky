@@ -6,7 +6,10 @@
 
 use gpui_kit::{App, Global};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+};
 
 const MAX_RECENT: usize = 20;
 
@@ -24,10 +27,12 @@ pub struct State {
     pub left_width: Option<f32>,
     #[serde(default)]
     pub right_width: Option<f32>,
+    /// Lo abierto en la columna derecha: una sección y, aparte, las terminales.
     #[serde(default)]
-    pub right_map_height: Option<f32>,
+    pub right_open: Option<Vec<String>>,
+    /// Columna derecha oculta.
     #[serde(default)]
-    pub right_bottom_height: Option<f32>,
+    pub right_hidden: bool,
     #[serde(default)]
     pub settings: Settings,
     /// Project open when kuaky was closed; reopened on launch (`None` = Home).
@@ -49,7 +54,7 @@ pub struct Settings {
     /// Custom base directory for git worktrees (defaults to `~/.kuaky/worktrees`).
     #[serde(default)]
     pub worktrees_dir: String,
-    /// Right-panel tabs the user hid (`files`, `changes`, `branches`, `prs`, `graph`).
+    /// Right-column sections the user removed (`files`, `changes`, `branches`, `prs`, `graph`…).
     #[serde(default)]
     pub hidden_panels: Vec<String>,
     /// How the single "Merge" button merges PRs: `merge`, `squash` or `rebase`.
@@ -185,6 +190,15 @@ pub struct ProjectState {
     /// Filtro de actividad activo en la lista de sesiones (`""` = All).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_filter: String,
+    /// Barra izquierda agrupada por estado (por defecto, un árbol por objetivo).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_by_status: bool,
+    /// Sesiones (uid) pospuestas → hora Unix a la que vuelven.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub snoozed: BTreeMap<String, i64>,
+    /// Sesiones (uid) dadas por terminadas → cuándo.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settled: BTreeMap<String, i64>,
     /// Pestaña del lienzo abierta, con el artefacto que mostraba ("" si ninguno).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canvas: Option<String>,

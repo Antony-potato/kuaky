@@ -225,6 +225,14 @@ pub fn pull_requests(json: &str) -> anyhow::Result<Vec<PullRequest>> {
     Ok(serde_json::from_str(json)?)
 }
 
+/// Suma de `git diff --numstat` (los binarios salen con «-» y no cuentan).
+pub fn numstat_total(out: &str) -> (u64, u64) {
+    out.lines().fold((0, 0), |(added, removed), line| {
+        let mut cols = line.split('\t').map(|c| c.parse::<u64>().unwrap_or(0));
+        (added + cols.next().unwrap_or(0), removed + cols.next().unwrap_or(0))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

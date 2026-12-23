@@ -108,6 +108,7 @@ impl ProjectView {
             "open_session" => self.tool_open_session(&call.session, &call.args, window, cx),
             "list_sessions" => Ok(self.tool_list_sessions(&call.session, cx)),
             "read_session" => self.tool_read_session(&call.session, &call.args, cx),
+            "read_thread" => self.tool_read_thread(&call.session, &call.args, cx),
             "send_to_session" => self.tool_send(&call.session, &call.args, cx),
             other => Err(format!("Unknown tool: {other}")),
         };
@@ -120,7 +121,7 @@ impl ProjectView {
 
     /// Abre otro agente como chat, como sub-línea de la línea de quien llama
     /// (o en la misma, si es relevo), y le manda la tarea sin preguntar.
-    fn tool_open_session(&mut self, caller: &str, args: &Value, window: &mut Window, cx: &mut Context<Self>) -> Result<String, String> {
+    pub(super) fn tool_open_session(&mut self, caller: &str, args: &Value, window: &mut Window, cx: &mut Context<Self>) -> Result<String, String> {
         let agent = arg(args, "agent").ok_or("Missing `agent`.")?;
         let harness = parse_agent(agent).ok_or_else(|| format!("Unknown agent `{agent}`. Use one of: {}.", AGENTS.join(", ")))?;
         let task = arg(args, "task").ok_or("Missing `task`: write the brief for the other agent.")?;
@@ -213,6 +214,9 @@ impl ProjectView {
             })
             .ok_or("kuaky could not open the chat.")?;
         let uid = child.read(cx).uid.clone();
+        if !handoff {
+            self.expect_report(&uid, caller);
+        }
         child.update(cx, |v, cx| v.submit_text(prompt, cx));
         if handoff {
             let station = format!("Hand-off · {}", harness.label());
@@ -224,10 +228,11 @@ impl ProjectView {
         let where_ = if handoff { format!("on your line \"{line_name}\"") } else { format!("on the sub-line \"{line_name}\"") };
         Ok(format!(
             "Opened {} as session `{uid}` {where_}, in {}. It is working on the task now{}. \
-             Use read_session with this id when the user asks how it is going. Sessions open besides the main one: {}.",
+             {}Use read_session with this id when the user asks how it is going. Sessions open besides the main one: {}.",
             harness.label(),
             cwd.display(),
             if handoff { "" } else { "; keep doing your part" },
+            if handoff { "" } else { "kuaky sends you its answer when it finishes: don't wait for it or poll. " },
             match limit {
                 Some(max) => format!("{} of {max}", open.len() + 1),
                 None => format!("{} (no limit)", open.len() + 1),
@@ -303,6 +308,13 @@ impl ProjectView {
         Ok(out)
     }
 
+    /// El propio hilo de quien llama (lo que no cupo al cambiar de agente).
+    fn tool_read_thread(&self, caller: &str, args: &Value, cx: &App) -> Result<String, String> {
+        let number = |key: &str| args.get(key).and_then(Value::as_u64).map(|n| n as usize);
+        let view = self.chat_view_of(caller, cx).ok_or("Your session is not open in kuaky.")?;
+        view.read(cx).read_thread(number("turn"), number("offset").unwrap_or(0))
+    }
+
     fn tool_send(&mut self, caller: &str, args: &Value, cx: &mut Context<Self>) -> Result<String, String> {
         let target = arg(args, "session").ok_or("Missing `session`.")?;
         let message = arg(args, "message").ok_or("Missing `message`.")?;
@@ -318,8 +330,14 @@ impl ProjectView {
             ChatStatus::Ready => false,
         };
         let text = format!("Message from {from} (the session that opened you):\n\n{message}");
+        // Al revés no: si una sesión le escribe a quien la abrió, ese ya le contesta si quiere.
+        let answers = self.lines.session(caller).and_then(|s| s.opened_by.as_deref()) != Some(target);
+        if answers {
+            self.expect_report(target, caller);
+        }
         view.update(cx, |v, cx| v.submit_text(text, cx));
-        Ok(if busy { "Queued: it is busy and gets it when its turn ends.".into() } else { "Sent.".into() })
+        let sent = if busy { "Queued: it is busy and gets it when its turn ends." } else { "Sent." };
+        Ok(if answers { format!("{sent} kuaky sends you its answer when it finishes.") } else { sent.into() })
     }
 }
 

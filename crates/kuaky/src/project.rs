@@ -1,6 +1,5 @@
 //! Project workspace view: open agent sessions on the left, tabs in the center,
-//! collapsible files/git/PRs/graph + embedded terminals on the right, and a
-//! compact activity/status bar at the bottom.
+//! and one scrolling column of foldable sections on the right.
 
 use crate::agent_status::AgentState;
 use crate::agent_tasks::TaskWatcher;
@@ -19,7 +18,7 @@ use crate::state::{self, SavedSession};
 use crate::style::{self, human};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::resizable::{ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::resizable::{ResizablePanelEvent, ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -34,7 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-actions!(project, [NewTerminal, CloseTab, NextTab, PrevTab, QuickOpenFile, SearchProject, ToggleSidebar, OpenBrowser]);
+actions!(project, [NewTerminal, CloseTab, NextTab, PrevTab, QuickOpenFile, SearchProject, ToggleSidebar, ToggleRightColumn, OpenBrowser]);
 
 #[path = "metro.rs"]
 mod metro;
@@ -44,6 +43,16 @@ mod prs;
 pub(crate) mod delegate;
 #[path = "artifacts.rs"]
 mod artifacts;
+#[path = "triage.rs"]
+mod triage;
+#[path = "autopilot.rs"]
+mod autopilot;
+#[path = "session_tree.rs"]
+mod session_tree;
+#[path = "right_panel.rs"]
+mod right_panel;
+#[path = "doc_pane.rs"]
+mod doc_pane;
 pub(crate) use prs::pr_numbers_in;
 pub use metro::LiveSummary;
 
@@ -57,12 +66,16 @@ struct ChatOpts {
     draft: Option<String>,
     role: Option<String>,
     cwd: Option<PathBuf>,
+    /// Dónde trabajaba la última vez, si el agente se había cambiado de carpeta.
+    works_in: Option<PathBuf>,
     /// Sesión que la abrió con las herramientas de kuaky.
     opened_by: Option<String>,
     /// Abrir la pestaña sin cambiar a ella ni tomar el foco.
     background: bool,
     /// Restaurada en segundo plano: no arranca el proceso del agente hasta que el usuario la abra.
     lazy: bool,
+    /// Modelo con el que empieza (comparar modelos).
+    model: Option<String>,
 }
 
 /// How to start an agent terminal.
@@ -94,6 +107,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-]", NextTab, Some("Project")),
         KeyBinding::new("cmd-shift-[", PrevTab, Some("Project")),
         KeyBinding::new("cmd-b", ToggleSidebar, Some("Project")),
+        KeyBinding::new("cmd-alt-b", ToggleRightColumn, Some("Project")),
         KeyBinding::new("cmd-shift-b", OpenBrowser, Some("Project")),
     ]);
     #[cfg(not(target_os = "macos"))]
@@ -106,6 +120,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-tab", NextTab, Some("Project && !Terminal")),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Project && !Terminal")),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("Project && !Terminal")),
+        KeyBinding::new("ctrl-alt-b", ToggleRightColumn, Some("Project && !Terminal")),
     ]);
 }
 
@@ -278,7 +293,7 @@ impl Render for DraggedSession {
             .py_1()
             .rounded_md()
             .border_1()
-            .border_color(style::accent())
+            .border_color(style::muted())
             .bg(style::panel_hover())
             .text_sm()
             .text_color(style::text())
@@ -296,86 +311,98 @@ struct RightTerminal {
     view: Entity<TerminalView>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum SidePanel {
-    Files,
-    Changes,
+/// Secciones de la columna derecha, en el orden en que se apilan.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SidePanel {
     Branches,
+    Session,
+    Changes,
     Prs,
-    Actions,
+    Files,
+    Map,
     Graph,
+    Actions,
     Artifacts,
+    Terminals,
 }
 
 impl SidePanel {
-    pub(crate) const ALL: [SidePanel; 7] = [
-        SidePanel::Files,
-        SidePanel::Changes,
+    pub(crate) const ALL: [SidePanel; 10] = [
         SidePanel::Branches,
+        SidePanel::Session,
+        SidePanel::Changes,
         SidePanel::Prs,
-        SidePanel::Actions,
+        SidePanel::Files,
+        SidePanel::Map,
         SidePanel::Graph,
+        SidePanel::Actions,
         SidePanel::Artifacts,
+        SidePanel::Terminals,
     ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            SidePanel::Files => "Files",
+            SidePanel::Session => "Plan",
             SidePanel::Changes => "Changes",
+            SidePanel::Files => "Files",
+            SidePanel::Map => "Map",
+            SidePanel::Prs => "Pull requests",
             SidePanel::Branches => "Branches",
-            SidePanel::Prs => "Pull Requests",
             SidePanel::Actions => "Actions",
-            SidePanel::Graph => "Graph",
-            SidePanel::Artifacts => "Artifacts",
+            SidePanel::Graph => "History",
+            SidePanel::Artifacts => "Diagrams and browser",
+            SidePanel::Terminals => "Terminals",
         }
     }
 
     pub(crate) fn key(self) -> &'static str {
         match self {
-            SidePanel::Files => "files",
+            SidePanel::Session => "session",
             SidePanel::Changes => "changes",
-            SidePanel::Branches => "branches",
+            SidePanel::Files => "files",
+            SidePanel::Map => "map",
             SidePanel::Prs => "prs",
+            SidePanel::Branches => "branches",
             SidePanel::Actions => "actions",
             SidePanel::Graph => "graph",
             SidePanel::Artifacts => "artifacts",
+            SidePanel::Terminals => "terminals",
         }
     }
 
-    /// One line for Settings, so each tab is clear.
+    /// One line for Settings, so each section is clear.
     pub(crate) fn about(self) -> &'static str {
         match self {
-            SidePanel::Files => "Project file tree.",
+            SidePanel::Session => "The open session: its plan, subagents and pull request.",
             SidePanel::Changes => "Uncommitted changes in this folder.",
-            SidePanel::Branches => "Branches and worktrees (separate folders where an agent works on its own branch without touching yours).",
+            SidePanel::Files => "Project file tree.",
+            SidePanel::Map => "Goals and their sessions, as a small map.",
             SidePanel::Prs => "Open pull requests: merge, resolve conflicts, see which session made each one.",
+            SidePanel::Branches => "Branches and worktrees (separate folders where an agent works on its own branch without touching yours).",
             SidePanel::Actions => "GitHub Actions: launch a workflow by hand (branch and inputs), follow its runs, re-run or cancel.",
             SidePanel::Graph => "Commit history as a graph, like VS Code.",
             SidePanel::Artifacts => "Diagrams the agents drew, and a preview of the running project.",
+            SidePanel::Terminals => "Terminals beside the chat.",
         }
     }
 
     fn icon(self) -> &'static str {
         match self {
-            SidePanel::Files => "folder",
-            SidePanel::Changes => "git-compare",
-            SidePanel::Branches => "git-branch",
+            SidePanel::Session => "list-checks",
+            SidePanel::Changes => "file-diff",
+            SidePanel::Files => "files",
+            SidePanel::Map => "route",
             SidePanel::Prs => "git-pull-request",
+            SidePanel::Branches => "git-branch",
             SidePanel::Actions => "circle-play",
             SidePanel::Graph => "git-graph",
             SidePanel::Artifacts => "shapes",
+            SidePanel::Terminals => "terminal",
         }
     }
 }
 
-/// Summary of an agent session that ran in this project.
-/// Sección del panel derecho expandida para ocupar todo el alto.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RightExpanded {
-    Map,
-    Terminals,
-}
-
+/// Actividad de un agente en este proyecto.
 struct ActivityRow {
     agent: Agent,
     model: Arc<str>,
@@ -389,6 +416,8 @@ struct GitState {
     branch: Option<String>,
     default_branch: Option<String>,
     changes: Vec<Change>,
+    /// Líneas agregadas y quitadas sin commit.
+    changed_lines: (u64, u64),
     branches: Vec<Branch>,
     worktrees: Vec<Worktree>,
     prs: Option<Result<Vec<PullRequest>, String>>,
@@ -407,12 +436,11 @@ pub struct ProjectView {
     tree: Entity<FileTree>,
     graph: Entity<GraphView>,
     actions: Entity<crate::actions_panel::ActionsPanel>,
-    /// Active top-right panel (`None` when hidden).
-    panel: Option<SidePanel>,
+    /// Columna derecha: secciones apiladas.
+    right: right_panel::RightColumn,
     /// Embedded terminals in the bottom-right zone.
     right_terminals: Vec<RightTerminal>,
     active_right_terminal: Option<usize>,
-    right_split: Entity<ResizableState>,
     git: GitState,
     /// Agents detected on this machine and their CLI path.
     installed: HashMap<Harness, PathBuf>,
@@ -429,7 +457,6 @@ pub struct ProjectView {
     new_session_menu: bool,
     /// New sessions open as kuaky's own chat (ACP) instead of a terminal.
     previous_expanded: bool,
-    activity_open: bool,
     activity: Vec<ActivityRow>,
     today_by_agent: HashMap<Agent, (u64, u64)>,
     limits: Vec<AgentLimits>,
@@ -465,6 +492,10 @@ pub struct ProjectView {
     shown_doc: Option<usize>,
     /// The right (document) side was closed with its ×.
     doc_hidden: bool,
+    /// La lista de documentos abiertos está desplegada.
+    docs_menu: bool,
+    /// Columna derecha a la vista aunque haya un documento en su lugar.
+    column_beside_doc: bool,
     center_split: Entity<ResizableState>,
     /// Left sidebar folded into a thin rail.
     left_collapsed: bool,
@@ -473,6 +504,8 @@ pub struct ProjectView {
     /// Barra plegada abierta encima de todo mientras el cursor está en ella.
     left_peek: bool,
     layout_collapsed: Entity<ResizableState>,
+    /// Sin columna derecha.
+    layout_wide: Entity<ResizableState>,
     /// Sesión (uid) → PR que hizo.
     session_prs: HashMap<String, u64>,
     /// Sesiones (uid) con su lista de subagentes abierta; se guarda con el proyecto.
@@ -486,11 +519,30 @@ pub struct ProjectView {
     /// Buscador rápido de sesiones/archivados abierto en la barra izquierda.
     session_search_open: bool,
     session_search: Entity<InputState>,
+    sessions_scroll: ScrollHandle,
     /// Filtro de fecha en la barra izquierda de sesiones; se guarda con el proyecto.
     session_filter: DateFilter,
     session_filter_menu: bool,
     session_filter_pick_day: bool,
     session_filter_closed: Option<Instant>,
+    /// Barra como árbol por objetivo en vez de por estado; se guarda con el proyecto.
+    group_by_line: bool,
+    /// Solo las sesiones de esta línea (y sus sub-líneas) en la barra por estado.
+    line_filter: Option<String>,
+    /// Sesiones (uid) pospuestas, con la hora (Unix) a la que vuelven.
+    snoozed: HashMap<String, i64>,
+    /// Encargos entre sesiones: quien trabaja → quien espera su respuesta.
+    reports: HashMap<String, String>,
+    /// Sesiones (uid) dadas por terminadas, y cuándo.
+    settled: HashMap<String, i64>,
+    /// Secciones plegables (pospuestas, terminadas) que el usuario abrió.
+    open_sections: Vec<triage::Section>,
+    /// Menú abierto de una sesión de la barra (id de su pestaña).
+    row_menu: Option<(usize, triage::RowMenu)>,
+    row_menu_closed: Option<(usize, Instant)>,
+    snooze_hours: Entity<InputState>,
+    undo: Option<triage::Undo>,
+    undo_serial: usize,
     /// Sesiones (uid) que terminaron un turno y el usuario aún no ha visto.
     unseen_done: std::collections::HashSet<String>,
     /// Sesión resolviendo conflictos de un PR → se une cuando termine su turno.
@@ -499,14 +551,12 @@ pub struct ProjectView {
     pr_date_filter: DateFilter,
     pr_author_filter: Option<String>,
     pr_filter_menu: Option<prs::PrFilterMenu>,
+    /// La barra de filtros de los PRs está a la vista.
+    pr_filters_shown: bool,
     pr_filter_pick_day: bool,
     pr_filter_closed: Option<Instant>,
     pr_session_menu: Option<u64>,
     pr_session_closed: Option<Instant>,
-    mini_map_collapsed: bool,
-    right_map_split: Entity<ResizableState>,
-    right_expanded: Option<RightExpanded>,
-    right_terminals_collapsed: bool,
     /// Shown in the window (other projects stay open in the background).
     visible: bool,
     /// Suppresses intermediate `persist()` calls while restoring saved files/sessions in `new`.
@@ -525,7 +575,7 @@ impl ProjectView {
         let actions = cx.new(|_| crate::actions_panel::ActionsPanel::new(repo.clone()));
         let actions_sub = cx.subscribe_in(&actions, window, |this, _, ev: &crate::actions_panel::ActionsEvent, window, cx| match ev {
             crate::actions_panel::ActionsEvent::Finished { title, message } => {
-                let shown = this.panel == Some(SidePanel::Actions);
+                let shown = this.right_column_shown(cx) && this.is_section_open(SidePanel::Actions, cx);
                 this.notify(title.clone(), message.clone(), shown, window, cx);
                 cx.notify();
             }
@@ -553,24 +603,6 @@ impl ProjectView {
                 });
             }
         });
-        let right_split = cx.new(|_| ResizableState::default());
-        let right_split_sub = cx.subscribe(&right_split, |_, split, _: &ResizablePanelEvent, cx| {
-            let sizes = split.read(cx).sizes().clone();
-            if sizes.len() == 2 {
-                state::update(cx, |s| {
-                    s.right_bottom_height = Some(f32::from(sizes[1]));
-                });
-            }
-        });
-        let right_map_split = cx.new(|_| ResizableState::default());
-        let right_map_split_sub = cx.subscribe(&right_map_split, |_, split, _: &ResizablePanelEvent, cx| {
-            let sizes = split.read(cx).sizes().clone();
-            if sizes.len() == 2 {
-                state::update(cx, |s| {
-                    s.right_map_height = Some(f32::from(sizes[1]));
-                });
-            }
-        });
         let key = root.to_string_lossy().into_owned();
         state::update(cx, |s| state::touch_recent(s, &key));
         let saved = state::get(cx).projects.get(&key).cloned().unwrap_or_default();
@@ -587,10 +619,17 @@ impl ProjectView {
         }).collect();
         let previous = with_agent_history(closed, &root);
         let key_path = root.clone();
+        let right = right_panel::RightColumn::new(&root);
         let session_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter sessions…"));
         let session_search_sub = cx.subscribe(&session_search, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
+            }
+        });
+        let snooze_hours = cx.new(|cx| InputState::new(window, cx).placeholder("Hours, then Enter"));
+        let snooze_sub = cx.subscribe(&snooze_hours, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.snooze_typed(cx);
             }
         });
         let lsp = cx.new(|_| crate::lsp::LspStore::new(root.clone()));
@@ -610,10 +649,9 @@ impl ProjectView {
             tree,
             graph,
             actions,
-            panel: Some(SidePanel::Files),
+            right,
             right_terminals: Vec::new(),
             active_right_terminal: None,
-            right_split,
             git: GitState::default(),
             installed: HashMap::new(),
             chat_agents: HashMap::new(),
@@ -622,7 +660,6 @@ impl ProjectView {
             new_session_branch: false,
             new_session_menu: false,
             previous_expanded: false,
-            activity_open: false,
             limits: Vec::new(),
             focus: cx.focus_handle(),
             previous,
@@ -647,11 +684,14 @@ impl ProjectView {
             shown_session: None,
             shown_doc: None,
             doc_hidden: false,
+            docs_menu: false,
+            column_beside_doc: false,
             center_split: cx.new(|_| ResizableState::default()),
             left_collapsed: state::get(cx).left_collapsed || (cfg!(feature = "screenshot") && std::env::var("KUAKY_DEMO_COLLAPSED").is_ok()),
             rail_hovered: false,
             left_peek: cfg!(feature = "screenshot") && std::env::var("KUAKY_DEMO_PEEK").is_ok(),
             layout_collapsed: cx.new(|_| ResizableState::default()),
+            layout_wide: cx.new(|_| ResizableState::default()),
             session_prs: HashMap::new(),
             subagents_open: saved.subagents_open.iter().cloned().collect(),
             collapsed_lines: saved.collapsed_lines.iter().cloned().collect(),
@@ -659,26 +699,35 @@ impl ProjectView {
             sessions_archived_view: false,
             session_search_open: false,
             session_search,
+            sessions_scroll: ScrollHandle::new(),
             session_filter: DateFilter::from_key(&saved.session_filter),
             session_filter_menu: false,
             session_filter_pick_day: false,
             session_filter_closed: None,
+            group_by_line: !saved.group_by_status,
+            line_filter: None,
+            snoozed: saved.snoozed.clone().into_iter().collect(),
+            reports: HashMap::new(),
+            settled: saved.settled.clone().into_iter().collect(),
+            open_sections: Vec::new(),
+            row_menu: None,
+            row_menu_closed: None,
+            snooze_hours,
+            undo: None,
+            undo_serial: 0,
             unseen_done: std::collections::HashSet::new(),
             pending_merges: HashMap::new(),
             pr_date_filter: DateFilter::All,
             pr_author_filter: None,
             pr_filter_menu: None,
+            pr_filters_shown: false,
             pr_filter_pick_day: false,
             pr_filter_closed: None,
             pr_session_menu: None,
             pr_session_closed: None,
-            mini_map_collapsed: false,
-            right_map_split,
-            right_expanded: None,
-            right_terminals_collapsed: false,
             visible: true,
             restoring: true,
-            _subs: vec![sub, graph_sub, layout_sub, right_split_sub, right_map_split_sub, session_search_sub, lsp_sub],
+            _subs: vec![sub, graph_sub, layout_sub, session_search_sub, snooze_sub, lsp_sub],
         };
         this._subs.push(actions_sub);
         let actions_obs = cx.observe(&this.actions, |_, _, cx| cx.notify());
@@ -692,6 +741,7 @@ impl ProjectView {
             });
         }
         this.start_map_refresh(cx);
+        this.load_open_sections(cx);
         this.detect_agents(cx);
         this.start_git_refresh(cx);
         this.start_pr_refresh(cx);
@@ -722,7 +772,10 @@ impl ProjectView {
             this.resume_with(0, background, background, window, cx);
         }
         this.restoring = false;
+        // Se empieza con el chat y la columna; los documentos quedan a un clic en ella.
+        this.doc_hidden = true;
         this.persist(cx);
+        this.find_workplaces(cx);
         this
     }
 
@@ -750,15 +803,7 @@ impl ProjectView {
 
     pub fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
         self.detect_agents(cx);
-        // A hidden tab can't stay open.
-        if self.panel.is_some_and(|p| !self.visible_panels(cx).contains(&p)) {
-            self.panel = self.visible_panels(cx).first().copied();
-        }
         cx.notify();
-    }
-
-    pub fn open_search_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_search(window, cx);
     }
 
     /// Saves open files and sessions for this project.
@@ -774,54 +819,7 @@ impl ProjectView {
                 _ => None,
             })
             .collect();
-        let mut sessions: Vec<SavedSession> = self
-            .tabs
-            .iter()
-            .filter_map(|t| match &t.kind {
-                TabKind::Terminal { harness, worktree, cwd, view, custom_name, custom_color } if !view.read(cx).exited => {
-                    let v = view.read(cx);
-                    let conversation = v.agent_session.clone().or_else(|| match harness {
-                        Harness::Antigravity => crate::agent_history::agy_current(cwd, v.started_at),
-                        _ => None,
-                    });
-                    Some(SavedSession {
-                        uid: Some(v.uid.clone()),
-                        harness: harness.key().to_string(),
-                        cwd: cwd.to_string_lossy().into_owned(),
-                        worktree: worktree.clone(),
-                        works_in: None,
-                        custom_name: custom_name.clone(),
-                        custom_color: *custom_color,
-                        conversation,
-                        chat: false,
-                        open: true,
-                        from_history: false,
-                        updated: None,
-                    })
-                }
-                TabKind::Chat { view, harness } => {
-                    let v = view.read(cx);
-                    // Preserve resumed chats even before `session/load` finishes (or if it failed),
-                    // so opening another tab or restarting kuaky never drops still-connecting chats.
-                    let conversation = v.session.clone().or_else(|| v.launch.resume.clone())?;
-                    Some(SavedSession {
-                        uid: Some(v.uid.clone()),
-                        harness: harness.key().to_string(),
-                        cwd: v.launch.cwd.to_string_lossy().into_owned(),
-                        worktree: None,
-                        works_in: Some(&v.workdir).filter(|d| **d != v.launch.cwd).map(|d| d.to_string_lossy().into_owned()),
-                        custom_name: v.title.clone(),
-                        custom_color: None,
-                        conversation: Some(conversation),
-                        chat: true,
-                        open: true,
-                        from_history: false,
-                        updated: None,
-                    })
-                }
-                _ => None,
-            })
-            .collect();
+        let mut sessions: Vec<SavedSession> = self.tabs.iter().filter_map(|t| self.saved_session(t, cx)).collect();
         for p in self.previous.iter().filter(|p| !p.from_history) {
             let mut p = p.clone();
             p.open = false;
@@ -838,6 +836,10 @@ impl ProjectView {
         let mut pinned_lines: Vec<String> = self.pinned_lines.iter().filter(|id| self.lines.get(id).is_some()).cloned().collect();
         pinned_lines.sort();
         let session_filter = self.session_filter.to_key();
+        let kept = |uid: &str| sessions.iter().any(|s| s.uid.as_deref() == Some(uid));
+        let snoozed = self.snoozed.iter().filter(|(u, _)| kept(u)).map(|(u, t)| (u.clone(), *t)).collect();
+        let settled = self.settled.iter().filter(|(u, _)| kept(u)).map(|(u, t)| (u.clone(), *t)).collect();
+        let group_by_status = !self.group_by_line;
         let canvas = self.tabs.iter().find_map(|t| match &t.kind {
             TabKind::Canvas(v) => Some(v.read(cx).current().unwrap_or_default()),
             _ => None,
@@ -850,9 +852,77 @@ impl ProjectView {
         state::update(cx, |s| {
             s.projects.insert(
                 key,
-                state::ProjectState { files, sessions, subagents_open, collapsed_lines, pinned_lines, session_filter, canvas, browser },
+                state::ProjectState {
+                    files,
+                    sessions,
+                    subagents_open,
+                    collapsed_lines,
+                    pinned_lines,
+                    session_filter,
+                    group_by_status,
+                    snoozed,
+                    settled,
+                    canvas,
+                    browser,
+                },
             );
         });
+    }
+
+    /// Lo necesario para volver a abrir esta sesión (`None` si no hay cómo retomarla).
+    fn saved_session(&self, tab: &Tab, cx: &App) -> Option<SavedSession> {
+        match &tab.kind {
+            TabKind::Terminal { harness, worktree, cwd, view, custom_name, custom_color } if !view.read(cx).exited => {
+                let v = view.read(cx);
+                let conversation = v.agent_session.clone().or_else(|| match harness {
+                    Harness::Antigravity => crate::agent_history::agy_current(cwd, v.started_at),
+                    _ => None,
+                });
+                Some(SavedSession {
+                    uid: Some(v.uid.clone()),
+                    harness: harness.key().to_string(),
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    worktree: worktree.clone(),
+                    works_in: None,
+                    custom_name: custom_name.clone(),
+                    custom_color: *custom_color,
+                    conversation,
+                    chat: false,
+                    open: true,
+                    from_history: false,
+                    updated: None,
+                })
+            }
+            TabKind::Chat { view, harness } => {
+                let v = view.read(cx);
+                // El agente no guarda sesiones vacías: retomar una daría error.
+                if v.is_blank() {
+                    return None;
+                }
+                // Preserve resumed chats even before `session/load` finishes (or if it failed),
+                // so opening another tab or restarting kuaky never drops still-connecting chats.
+                let conversation = v.session.clone().or_else(|| v.launch.resume.clone());
+                // Con el hilo guardado por kuaky se puede volver aunque este agente aún no tenga sesión.
+                if conversation.is_none() && !v.keeps_thread() {
+                    return None;
+                }
+                Some(SavedSession {
+                    uid: Some(v.uid.clone()),
+                    harness: harness.key().to_string(),
+                    cwd: v.launch.cwd.to_string_lossy().into_owned(),
+                    worktree: None,
+                    works_in: (v.workdir != v.launch.cwd).then(|| v.workdir.to_string_lossy().into_owned()),
+                    custom_name: v.title.clone(),
+                    custom_color: None,
+                    conversation,
+                    chat: true,
+                    open: true,
+                    from_history: false,
+                    updated: None,
+                })
+            }
+            _ => None,
+        }
     }
 
     fn resume(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -876,6 +946,7 @@ impl ProjectView {
                 uid: saved.uid.clone(),
                 title: saved.custom_name.clone(),
                 cwd: Some(cwd),
+                works_in: saved.works_in.clone().map(PathBuf::from),
                 background,
                 lazy,
                 ..Default::default()
@@ -969,6 +1040,48 @@ impl ProjectView {
         out
     }
 
+    /// Agentes con los que puede seguir un chat (los visibles en Settings que hablan ACP).
+    fn chat_targets(&self, cx: &App) -> Vec<crate::chat_view::ChatAgent> {
+        let settings = &state::get(cx).settings;
+        Harness::AGENTS
+            .into_iter()
+            .filter(|h| settings.is_visible(h.key()))
+            .filter_map(|harness| {
+                let (program, args) = self.chat_agents.get(&harness).cloned()?;
+                Some(crate::chat_view::ChatAgent { harness, program, args })
+            })
+            .collect()
+    }
+
+    fn sync_chat_agents(&self, cx: &mut Context<Self>) {
+        let agents = self.chat_targets(cx);
+        for view in self.all_chats() {
+            view.update(cx, |v, cx| {
+                v.agents = agents.clone();
+                cx.notify();
+            });
+        }
+    }
+
+    /// El chat cambió de agente: pestaña, mapa y sesión guardada siguen al nuevo.
+    fn on_agent_changed(&mut self, view: &Entity<ChatView>, window: &mut Window, cx: &mut Context<Self>) {
+        let (uid, next, conversation) = {
+            let v = view.read(cx);
+            (v.uid.clone(), v.launch.harness, v.session.clone().or_else(|| v.launch.resume.clone()))
+        };
+        for tab in &mut self.tabs {
+            if let TabKind::Chat { view: v, harness } = &mut tab.kind {
+                if v == view {
+                    *harness = next;
+                }
+            }
+        }
+        self.lines.set_agent(&uid, next.key(), &format!("{} · chat", next.label()), conversation);
+        self.relay_agent_changed(&uid, next.label(), cx);
+        view.update(cx, |v, cx| v.sync_placeholder(window, cx));
+        self.persist(cx);
+    }
+
     // ── agents and terminals ───────────────────────────────────────────
 
     fn detect_agents(&self, cx: &mut Context<Self>) {
@@ -1005,6 +1118,7 @@ impl ProjectView {
                 };
                 this.chat_agents = chat;
                 this.installed = found;
+                this.sync_chat_agents(cx);
                 cx.notify();
             })
             .ok();
@@ -1016,35 +1130,43 @@ impl ProjectView {
     #[cfg(feature = "screenshot")]
     pub fn demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(panel) = std::env::var("KUAKY_DEMO_PANEL") {
-            let p = match panel.as_str() {
-                "changes" => Some(SidePanel::Changes),
-                "branches" => Some(SidePanel::Branches),
-                "prs" => Some(SidePanel::Prs),
-                "actions" => Some(SidePanel::Actions),
-                "graph" => Some(SidePanel::Graph),
-                "none" => None,
-                _ => Some(SidePanel::Files),
-            };
-            self.panel = p;
-            if p == Some(SidePanel::Prs) && self.git.prs.is_none() {
-                self.load_prs(cx);
+            // Varias separadas por coma; "none" pliega todas.
+            state::update(cx, |s| s.right_open = Some(Vec::new()));
+            for p in SidePanel::ALL.into_iter().filter(|p| panel.split(',').any(|k| k == p.key())) {
+                self.show_section(p, cx);
             }
-            if p == Some(SidePanel::Actions) {
-                let branch = self.git.branch.clone();
-                self.actions.update(cx, |a, cx| {
-                    a.set_branch(branch);
-                    a.ensure_started(cx);
-                });
-            }
+        }
+        if std::env::var("KUAKY_DEMO_PRS").is_ok() {
+            // Después del primer `gh`, que sin remoto falla y dejaría el error.
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                this.update_in(cx, |this, window, cx| {
+                    this.git.prs = Some(Ok(prs::demo_prs()));
+                    if let Some(n) = std::env::var("KUAKY_DEMO_PR").ok().and_then(|n| n.parse().ok()) {
+                        this.open_pr(n, window, cx);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        // «x,y;x,y»: clics de verdad, uno por segundo.
+        if let Ok(clicks) = std::env::var("KUAKY_DEMO_CLICK") {
+            cx.spawn_in(window, async move |_, cx| {
+                cx.background_executor().timer(Duration::from_millis(5500)).await;
+                for (x, y) in clicks.split(';').filter_map(|c| c.split_once(',')).filter_map(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))) {
+                    cx.update(|window, cx| crate::app::demo_click(point(px(x), px(y)), window, cx)).ok();
+                    cx.background_executor().timer(Duration::from_millis(600)).await;
+                }
+            })
+            .detach();
         }
         if std::env::var("KUAKY_DEMO_NEW_SESSION").is_ok() {
             self.new_session_menu = true;
         }
         if let Ok(mode) = std::env::var("KUAKY_DEMO_MAP") {
             self.demo_map(mode == "board", window, cx);
-        }
-        if std::env::var("KUAKY_DEMO_ACTIVITY").is_ok() {
-            self.activity_open = true;
         }
         if std::env::var("KUAKY_DEMO_RIGHT_TERM").is_ok() {
             self.open_right_terminal(window, cx);
@@ -1097,6 +1219,166 @@ impl ProjectView {
                 self.chat_agents.insert(Harness::Claude, (PathBuf::from("python3"), vec![script.to_string_lossy().into_owned()]));
                 self.open_chat(Harness::Claude, window, cx);
             }
+            Ok("switch") => {
+                // Claude → Codex → Claude en el mismo chat, con un mensaje para cada uno.
+                // `KUAKY_DEMO_STEPS=codex:hola,claude:sigue` cambia los pasos; `KUAKY_DEMO_UID` y
+                // `KUAKY_DEMO_RESUME` abren un chat que ya existía.
+                let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kuaky-acp/tests/mock_agent.py");
+                for h in [Harness::Claude, Harness::Codex] {
+                    self.chat_agents.insert(h, (PathBuf::from("python3"), vec![script.to_string_lossy().into_owned(), h.key().into()]));
+                }
+                let opts = ChatOpts { uid: std::env::var("KUAKY_DEMO_UID").ok(), resume: std::env::var("KUAKY_DEMO_RESUME").ok(), ..Default::default() };
+                self.open_chat_with(Harness::Claude, opts, window, cx);
+                let steps = std::env::var("KUAKY_DEMO_STEPS").unwrap_or_else(|_| "claude:primero,codex:segundo,claude:tercero".into());
+                if let Some(TabKind::Chat { view, .. }) = self.tabs.last().map(|t| &t.kind) {
+                    let view = view.downgrade();
+                    cx.spawn(async move |_, cx| {
+                        for (agent, text) in steps.split(',').filter_map(|s| s.split_once(':')).filter_map(|(a, t)| Some((Harness::from_key(a)?, t))) {
+                            let _ = view.update(cx, |v, cx| {
+                                v.request_agent(agent, cx);
+                                v.submit_text(text.into(), cx);
+                            });
+                            cx.background_executor().timer(Duration::from_secs(3)).await;
+                        }
+                    })
+                    .detach();
+                }
+            }
+            Ok("features") => {
+                // Un chat con algo hecho y, encima, lo que pida `KUAKY_DEMO_DO`.
+                let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kuaky-acp/tests/mock_agent.py");
+                for h in [Harness::Claude, Harness::Codex] {
+                    self.chat_agents.insert(h, (PathBuf::from("python3"), vec![script.to_string_lossy().into_owned(), h.key().into()]));
+                }
+                let what = std::env::var("KUAKY_DEMO_DO").unwrap_or_default();
+                let uid = std::env::var("KUAKY_DEMO_UID").ok();
+                self.open_chat_with(Harness::Claude, ChatOpts { uid, ..Default::default() }, window, cx);
+                let Some(TabKind::Chat { view, .. }) = self.tabs.last().map(|t| &t.kind) else { return };
+                let view = view.clone();
+                if what == "restored" {
+                    return;
+                }
+                let first = std::env::var("KUAKY_DEMO_FIRST").unwrap_or_else(|_| "[quick] Queue edits offline and sync them on reconnect".into());
+                view.update(cx, |v, cx| v.submit_text(first, cx));
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
+                    let _ = this.update_in(cx, |this, window, cx| match what.as_str() {
+                        "mention" | "mention-send" => {
+                            let at = this.tabs.len();
+                            this.open_chat_with(Harness::Codex, ChatOpts { background: true, title: Some("Fix login".into()), ..Default::default() }, window, cx);
+                            if let Some(TabKind::Chat { view, .. }) = this.tabs.get(at).map(|t| &t.kind) {
+                                view.update(cx, |v, cx| v.submit_text("[quick] Fix the login".into(), cx));
+                            }
+                        }
+                        "select" | "select-quote" | "keys" => {}
+                        "queue" | "steer" => view.update(cx, |v, cx| {
+                            v.submit_text("[slow] Now add tests for the reconnect path".into(), cx);
+                            for t in ["Use the fake clock instead of sleeping", "Update the README when you finish", "Open a pull request"] {
+                                v.submit_text(t.into(), cx);
+                            }
+                        }),
+                        // Objetivos con subramas, para ver el árbol de sesiones.
+                        "tree" => this.demo_tree(&view, window, cx),
+                        "report" => {
+                            let uid = view.read(cx).uid.clone();
+                            let args = serde_json::json!({ "agent": "codex", "title": "Write the tests", "task": "[quick] Write the reconnect tests" });
+                            if let Err(err) = this.tool_open_session(&uid, &args, window, cx) {
+                                eprintln!("open_session: {err}");
+                            }
+                        }
+                        _ => {}
+                    });
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    if let Some(send) = what.strip_prefix("mention") {
+                        // La lista de menciones se refresca cada 3 s.
+                        cx.background_executor().timer(Duration::from_secs(3)).await;
+                        if send == "-send" {
+                            let _ = view.update_in(cx, |v, _, cx| v.submit_text("[quick] Continue the work of @chat:fix-login".into(), cx));
+                        }
+                    }
+                    if what.starts_with("select") || what == "keys" {
+                        // Eventos de verdad: arrastrar con el mouse sobre la respuesta, y ⌘F.
+                        let mut events = Vec::new();
+                        let (from, to) = (point(px(292.), px(225.)), point(px(600.), px(225.)));
+                        if what.starts_with("select") {
+                            events.push(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: from, click_count: 1, ..Default::default() }));
+                            for x in [350., 450., 600.] {
+                                events.push(PlatformInput::MouseMove(MouseMoveEvent {
+                                    position: point(px(x), px(225.)),
+                                    pressed_button: Some(MouseButton::Left),
+                                    ..Default::default()
+                                }));
+                            }
+                            events.push(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: to, click_count: 1, ..Default::default() }));
+                            if what == "select-quote" {
+                                let on = point(px(515.), px(255.));
+                                events.push(PlatformInput::MouseMove(MouseMoveEvent { position: on, ..Default::default() }));
+                                events.push(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: on, click_count: 1, ..Default::default() }));
+                                events.push(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: on, click_count: 1, ..Default::default() }));
+                            }
+                        }
+                        for ev in events {
+                            let _ = this.update_in(cx, |_, window, cx| window.defer(cx, |window, cx| {
+                                // La ventana de las capturas está fuera de la pantalla y no se pinta sola.
+                                window.draw(cx).clear(cx);
+                                let _ = window.dispatch_event(ev, cx);
+                                window.draw(cx).clear(cx);
+                            }));
+                            cx.background_executor().timer(Duration::from_millis(120)).await;
+                        }
+                        if what == "keys" {
+                            for key in ["cmd-f", "q", "u", "e", "u", "e", "enter"] {
+                                let key = Keystroke::parse(key).unwrap();
+                                let _ = this.update_in(cx, |_, window, cx| window.defer(cx, move |window, cx| {
+                                    let _ = window.dispatch_keystroke(key, cx);
+                                }));
+                                cx.background_executor().timer(Duration::from_millis(120)).await;
+                            }
+                        }
+                    }
+                    if what == "steer" {
+                        let _ = view.update(cx, |v, cx| v.demo_steer(cx));
+                    }
+                })
+                .detach();
+            }
+            Ok("triage") => {
+                // Una sesión en cada sección de la barra.
+                let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kuaky-acp/tests/mock_agent.py");
+                for h in [Harness::Claude, Harness::Codex] {
+                    self.chat_agents.insert(h, (PathBuf::from("python3"), vec![script.to_string_lossy().into_owned(), h.key().into()]));
+                }
+                let demo = [
+                    (Harness::Codex, "Rate limit the search API", "[ask] limit it"),
+                    (Harness::Claude, "Fix flaky checkout test", "[slow] fix the flaky test"),
+                    (Harness::Codex, "Rewrite the quickstart guide", "[quick] rewrite it"),
+                    (Harness::Claude, "Upgrade to Node 24", "[quick] upgrade"),
+                    (Harness::Claude, "Cache search results", "[quick] cache"),
+                    (Harness::Claude, "Sync offline edits on reconnect", "[quick] Notes typed offline are lost on reload. Queue edits locally and sync them when we reconnect."),
+                ];
+                let mut uids = Vec::new();
+                for (k, (h, title, prompt)) in demo.into_iter().enumerate() {
+                    let uid = format!("demo{k}");
+                    let opts = ChatOpts { uid: Some(uid.clone()), title: Some(title.into()), background: k + 1 < 6, ..Default::default() };
+                    self.open_chat_with(h, opts, window, cx);
+                    if let Some(TabKind::Chat { view, .. }) = self.tabs.last().map(|t| &t.kind) {
+                        view.update(cx, |v, cx| v.submit_text(prompt.into(), cx));
+                    }
+                    uids.push(uid);
+                }
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(4)).await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.settle(&uids[3], cx);
+                        this.snooze(&uids[4], jiff::Timestamp::now().as_second() + 7200, cx);
+                        if std::env::var("KUAKY_DEMO_ROW_MENU").is_ok() {
+                            let id = this.tabs[2].id;
+                            this.open_row_menu(id, triage::RowMenu::Actions, window, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
             Ok("delegate") => {
                 // Claude abre una sesión de Antigravity con las herramientas de kuaky.
                 let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kuaky-mcp/tests/mock_delegator.py");
@@ -1121,6 +1403,14 @@ impl ProjectView {
         }
     }
 
+    pub fn set_usage(&mut self, events: &[UsageEvent], cx: &mut Context<Self>) {
+        self.activity = activity_for(&self.root, events);
+        self.today_by_agent = today_usage_by_agent(events);
+        self.sync_usage(cx);
+        cx.notify();
+    }
+
+    /// Lo que enseña "Usage" debajo de la caja de cada chat.
     fn plan_usage(&self) -> Arc<PlanUsage> {
         let mut today: Vec<(Agent, u64, u64)> = self.today_by_agent.iter().map(|(a, (turns, tokens))| (*a, *turns, *tokens)).collect();
         today.retain(|(_, turns, tokens)| *turns > 0 || *tokens > 0);
@@ -1131,20 +1421,12 @@ impl ProjectView {
 
     fn sync_usage(&self, cx: &mut Context<Self>) {
         let usage = self.plan_usage();
-        for tab in &self.tabs {
-            let TabKind::Chat { view, .. } = &tab.kind else { continue };
+        for view in self.all_chats() {
             view.update(cx, |v, cx| {
                 v.plan_usage = usage.clone();
                 cx.notify();
             });
         }
-    }
-
-    pub fn set_usage(&mut self, events: &[UsageEvent], cx: &mut Context<Self>) {
-        self.activity = activity_for(&self.root, events);
-        self.today_by_agent = today_usage_by_agent(events);
-        self.sync_usage(cx);
-        cx.notify();
     }
 
     pub fn open_terminal(&mut self, harness: Harness, window: &mut Window, cx: &mut Context<Self>) {
@@ -1492,6 +1774,7 @@ impl ProjectView {
                             if !this.is_session_shown(&uid, cx) {
                                 this.unseen_done.insert(uid.clone());
                             }
+                            this.unshelve(&uid, cx);
                             this.lines.on_turn_done(&uid);
                         }
                         Some(AgentState::Working) => {
@@ -1508,6 +1791,7 @@ impl ProjectView {
                 }
                 TerminalViewEvent::Prompt(text) => {
                     let uid = view.read(cx).uid.clone();
+                    this.unshelve(&uid, cx);
                     this.unseen_done.remove(&uid);
                     this.lines.on_prompt(&uid, text);
                 }
@@ -1529,11 +1813,7 @@ impl ProjectView {
         self._subs.push(obs);
         self.right_terminals.push(RightTerminal { id, view });
         self.active_right_terminal = Some(self.right_terminals.len() - 1);
-        self.right_terminals_collapsed = false;
-        if self.right_expanded == Some(RightExpanded::Map) {
-            self.right_expanded = None;
-        }
-        cx.notify();
+        self.show_section(SidePanel::Terminals, cx);
     }
 
     fn close_right_terminal(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1543,10 +1823,6 @@ impl ProjectView {
         self.right_terminals.remove(index);
         if self.right_terminals.is_empty() {
             self.active_right_terminal = None;
-            self.right_terminals_collapsed = false;
-            if self.right_expanded == Some(RightExpanded::Terminals) {
-                self.right_expanded = None;
-            }
         } else {
             self.active_right_terminal = Some(index.min(self.right_terminals.len() - 1));
         }
@@ -1667,7 +1943,7 @@ impl ProjectView {
                             h_flex()
                                 .gap_1p5()
                                 .text_sm()
-                                .child(icons::ui("git-branch", px(13.), style::accent()))
+                                .child(icons::ui("git-branch", px(13.), style::text()))
                                 .child(div().truncate().child(name)),
                         )
                         .child(div().text_xs().truncate().text_color(style::faint()).child(branch.clone()))
@@ -1720,11 +1996,10 @@ impl ProjectView {
         self.open_chat_with(harness, ChatOpts::default(), window, cx);
     }
 
-    /// Opens kuaky's own chat (ACP) with an agent, attached to a metro line.
-    fn open_chat_with(&mut self, harness: Harness, opts: ChatOpts, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.new_session_menu = false;
+    /// Un chat con un agente, sin pestaña ni línea. `None`: ese agente no se puede abrir como chat.
+    fn new_chat_view(&self, harness: Harness, opts: &ChatOpts, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<ChatView>> {
         let Some((program, args)) = self.chat_agents.get(&harness).cloned().or_else(|| harness.chat_command()) else {
-            return false;
+            return None;
         };
         let cwd = opts.cwd.clone().filter(|c| c.is_dir()).unwrap_or_else(|| self.root.clone());
         // El uid va en las herramientas de kuaky (así sabe qué sesión las llama).
@@ -1741,16 +2016,34 @@ impl ProjectView {
             tools: delegate::mcp_server(&uid).into_iter().collect(),
             background: opts.background,
             lazy: opts.lazy,
-            model: None,
+            model: opts.model.clone(),
         };
         let view = cx.new(|cx| ChatView::new(launch, window, cx));
-        let usage = self.plan_usage();
+        let (usage, root) = (self.plan_usage(), self.root.clone());
+        let agents = self.chat_targets(cx);
         view.update(cx, |v, _| {
+            v.agents = agents;
             v.plan_usage = usage;
+            v.project = root;
             if let Some(title) = opts.title.clone().filter(|t| !t.is_empty()) {
                 v.title = Some(title);
             }
+            if let Some(path) = opts.works_in.clone() {
+                v.workdir = path.clone();
+                v.seed_place(path);
+            }
         });
+        Some(view)
+    }
+
+    /// Opens kuaky's own chat (ACP) with an agent, attached to a metro line.
+    fn open_chat_with(&mut self, harness: Harness, opts: ChatOpts, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.new_session_menu = false;
+        let Some(view) = self.new_chat_view(harness, &opts, window, cx) else { return false };
+        let (uid, cwd) = {
+            let v = view.read(cx);
+            (v.uid.clone(), v.launch.cwd.clone())
+        };
         let line_id = opts
             .line
             .filter(|l| self.lines.get(l).is_some())
@@ -1764,7 +2057,8 @@ impl ProjectView {
                 conversation: opts.resume.clone(),
                 cwd: cwd.to_string_lossy().into_owned(),
                 label: format!("{} · chat", harness.label()),
-                last_active: jiff::Timestamp::now(),
+                // Volver a abrir kuaky no cuenta como actividad.
+                last_active: self.lines.session(&uid).filter(|_| opts.lazy).map(|s| s.last_active).unwrap_or_else(jiff::Timestamp::now),
                 role: opts.role.clone(),
                 chat: true,
                 opened_by: opts.opened_by.clone(),
@@ -1775,7 +2069,9 @@ impl ProjectView {
                 .active
                 .and_then(|i| this.tabs.get(i))
                 .is_some_and(|tab| matches!(&tab.kind, TabKind::Chat { view: v, .. } if v == view));
+            let harness = view.read(cx).launch.harness;
             match ev {
+                ChatEvent::AgentChanged => this.on_agent_changed(view, window, cx),
                 ChatEvent::OpenDiff { title, patch } => {
                     let patch = patch.clone();
                     this.open_diff(title.clone(), "proposed agent change".into(), move || Ok(patch), window, cx);
@@ -1789,17 +2085,24 @@ impl ProjectView {
                     if !this.is_session_shown(&uid, cx) {
                         this.unseen_done.insert(uid.clone());
                     }
+                    this.unshelve(&uid, cx);
                     this.lines.on_turn_done(&uid);
                     this.relay_turn_done(&uid, cx);
+                    this.report_turn(&uid, None, cx);
                     this.finish_pending_merge(&uid, window, cx);
                     this.sync_session_prs(cx);
-                    this.notify(format!("{} finished", harness.label()), "Your turn.".into(), is_active_tab, window, cx)
+                    // El chat puede estar pasando ya a otro agente: se nombra al que respondió.
+                    let agent = view.read(cx).last_agent().unwrap_or_else(|| harness.label().to_string());
+                    this.notify(format!("{agent} finished"), "Your turn.".into(), is_active_tab, window, cx)
                 }
                 ChatEvent::Status => {
                     let v = view.read(cx);
                     if v.status == ChatStatus::Running {
                         let uid = v.uid.clone();
                         this.unseen_done.remove(&uid);
+                    } else if let ChatStatus::Error(e) = &v.status {
+                        let (uid, error) = (v.uid.clone(), e.to_string());
+                        this.report_turn(&uid, Some(error), cx);
                     }
                 }
                 ChatEvent::Follow { path, line } => {
@@ -1809,11 +2112,9 @@ impl ProjectView {
                     }
                 }
                 ChatEvent::OpenPr(n) => this.open_pr(*n, window, cx),
-                // Falta darle los agentes disponibles: todavía no se puede cambiar.
-                ChatEvent::AgentChanged => {}
                 ChatEvent::OpenChanges => {
-                    this.panel = Some(SidePanel::Changes);
-                    cx.notify();
+                    let cwd = view.read(cx).workdir.clone();
+                    this.open_session_changes(&cwd, window, cx);
                 }
                 ChatEvent::OpenTerminal => {
                     let launch = Launch { cwd: view.read(cx).workdir.clone(), command: None, prefill: None, env: Vec::new() };
@@ -1834,8 +2135,12 @@ impl ProjectView {
                 ChatEvent::OpenFile { path, line } => this.open_file_at(path.clone(), line.saturating_sub(1), 0, window, cx),
                 ChatEvent::Prompt(text) => {
                     let uid = view.read(cx).uid.clone();
+                    this.unshelve(&uid, cx);
                     this.unseen_done.remove(&uid);
-                    this.lines.on_prompt(&uid, text);
+                    // Los avisos de kuaky a una sesión no son un paso del objetivo.
+                    if !text.starts_with("[From kuaky") {
+                        this.lines.on_prompt(&uid, text);
+                    }
                 }
                 ChatEvent::Plan(entries) => {
                     let uid = view.read(cx).uid.clone();
@@ -1875,6 +2180,10 @@ impl ProjectView {
             self.push_tab(TabKind::Chat { view, harness }, window, cx);
         }
         true
+    }
+
+    pub fn open_search_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search(window, cx);
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1988,10 +2297,9 @@ impl ProjectView {
         if self.shown_session == Some(removed.id) {
             self.shown_session = None;
         }
-        if self.shown_doc == Some(removed.id) {
-            self.shown_doc = None;
-        }
-        if self.tabs.is_empty() {
+        if !was_session {
+            self.doc_closed(removed.id, index, window, cx);
+        } else if self.tabs.is_empty() {
             self.active = None;
             window.focus(&self.focus, cx);
         } else {
@@ -2123,12 +2431,15 @@ impl ProjectView {
             loop {
                 let r = repo.clone();
                 let with_branches = first;
-                let (branch, changes, branches, default_branch, worktrees, is_merging) = cx
+                let (branch, changes, changed_lines, branches, default_branch, worktrees, is_merging) = cx
                     .background_executor()
                     .spawn(async move {
+                        let changes = r.status().unwrap_or_default();
+                        let changed_lines = r.changed_lines(&changes);
                         (
                             r.current_branch().ok(),
-                            r.status().unwrap_or_default(),
+                            changes,
+                            changed_lines,
                             r.branches().unwrap_or_default(),
                             if with_branches { r.default_branch() } else { None },
                             r.worktrees().unwrap_or_default(),
@@ -2146,6 +2457,7 @@ impl ProjectView {
                         this.git.branch = branch;
                         this.git.branches = branches;
                         this.git.worktrees = worktrees;
+                        this.git.changed_lines = changed_lines;
                         if this.git.prs.is_some() {
                             this.sync_session_prs(cx);
                         }
@@ -2195,31 +2507,6 @@ impl ProjectView {
             .ok();
         })
         .detach();
-    }
-
-    fn toggle_panel(&mut self, panel: SidePanel, cx: &mut Context<Self>) {
-        if self.panel == Some(panel) {
-            self.panel = None;
-        } else {
-            self.panel = Some(panel);
-            if panel == SidePanel::Prs && self.git.prs.is_none() {
-                self.load_prs(cx);
-            }
-            if panel == SidePanel::Graph {
-                self.graph.update(cx, |g, cx| g.refresh(cx));
-            }
-            if panel == SidePanel::Artifacts {
-                self.refresh_local_urls(cx);
-            }
-            if panel == SidePanel::Actions {
-                let branch = self.git.branch.clone();
-                self.actions.update(cx, |a, cx| {
-                    a.set_branch(branch);
-                    a.ensure_started(cx);
-                });
-            }
-        }
-        cx.notify();
     }
 
     fn open_merge_modal(&mut self, branch: String, worktree: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -2474,21 +2761,31 @@ impl ProjectView {
         .detach();
     }
 
-    // ── render ──────────────────────────────────────────────────────────
-
-    fn session_badge(&self, tab: &Tab, now: Instant, cx: &App) -> SessionBadge {
-        match &tab.kind {
-            TabKind::Terminal { view, .. } => {
-                let t = view.read(cx);
-                terminal_status(t, now, self.unseen_done.contains(&t.uid)).1
+    /// Un objetivo con dos agentes ayudando (uno abrió a otro), un plan con partes y un chat suelto.
+    #[cfg(feature = "screenshot")]
+    fn demo_tree(&mut self, main: &Entity<ChatView>, window: &mut Window, cx: &mut Context<Self>) {
+        let uid = main.read(cx).uid.clone();
+        for (agent, title, task) in [("codex", "Write the reconnect tests", "[quick] Tests"), ("claude", "Check the login flow", "[slow] [worktree] Login")] {
+            let args = serde_json::json!({ "agent": agent, "title": title, "task": task });
+            if let Err(err) = self.tool_open_session(&uid, &args, window, cx) {
+                eprintln!("open_session: {err}");
             }
-            TabKind::Chat { view, .. } => {
-                let v = view.read(cx);
-                chat_status(v, self.unseen_done.contains(&v.uid)).1
-            }
-            _ => SessionBadge::Idle,
         }
+        let nested = self.lines.opened_from(&uid).first().map(|(_, s)| s.uid.clone());
+        if let Some(nested) = nested {
+            let args = serde_json::json!({ "agent": "claude", "title": "Fake clock for the tests", "task": "[quick] Clock" });
+            let _ = self.tool_open_session(&nested, &args, window, cx);
+        }
+        let plan = self.lines.create("Billing portal for clinics", LineKind::Plan, None, true);
+        let part = self.lines.create("Invoices", LineKind::Feature, Some(plan.clone()), true);
+        for (line, title) in [(&plan, "Design the payment page"), (&part, "Invoice PDF"), (&part, "Send invoices by email")] {
+            let opts = ChatOpts { background: true, line: Some(line.clone()), title: Some(title.into()), ..Default::default() };
+            self.open_chat_with(Harness::Codex, opts, window, cx);
+        }
+        self.open_chat_with(Harness::Claude, ChatOpts { background: true, title: Some("Why is the build slow?".into()), ..Default::default() }, window, cx);
     }
+
+    // ── render ──────────────────────────────────────────────────────────
 
     /// Última actividad conocida de una sesión abierta (entre `LineSession::last_active`,
     /// la terminal y el chat).
@@ -2518,9 +2815,14 @@ impl ProjectView {
 
     /// Botón y menú de filtros de actividad junto al título SESSIONS.
     fn session_filter_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let active = self.session_filter != DateFilter::All;
+        let line = self.line_filter.as_ref().filter(|_| !self.group_by_line).and_then(|id| self.lines.get(id)).map(|l| l.name.clone());
+        let active = self.session_filter != DateFilter::All || line.is_some();
         let open = self.session_filter_menu;
-        let label = self.session_filter.label();
+        let label = match (line, &self.session_filter) {
+            (Some(name), DateFilter::All) => name,
+            (Some(name), date) => format!("{} · {name}", date.label()),
+            (None, date) => date.label(),
+        };
         let today = jiff::Zoned::now().date();
         let item = |id: SharedString, text: String, target: DateFilter, cx: &mut Context<Self>| {
             let selected = self.session_filter == target;
@@ -2535,7 +2837,7 @@ impl ProjectView {
                 .text_color(if selected { style::text() } else { style::muted() })
                 .when(selected, |d| d.bg(style::panel_hover()))
                 .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-                .child(div().w(px(12.)).flex_none().when(selected, |d| d.child(icons::ui("check", px(11.), style::accent()))))
+                .child(div().w(px(12.)).flex_none().when(selected, |d| d.child(icons::ui("check", px(11.), style::text()))))
                 .child(div().flex_1().min_w_0().truncate().child(text))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -2554,17 +2856,17 @@ impl ProjectView {
             .id("session-filter-btn")
             .relative()
             .gap_1()
-            .px_1p5()
-            .py_0p5()
-            .rounded_sm()
+            .p_1()
+            .items_center()
+            .rounded_md()
             .cursor_pointer()
             .text_xs()
             .text_color(if active || open { style::text() } else { style::faint() })
             .when(active || open, |d| d.bg(style::panel_hover()))
             .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-            .tooltip(|window, cx| Tooltip::new("Filter sessions by last activity").build(window, cx))
-            .child(div().max_w(px(110.)).truncate().child(label))
-            .child(icons::ui("chevron-down", px(10.), if active || open { style::muted() } else { style::faint() }))
+            .tooltip(|window, cx| Tooltip::new("Group and filter sessions").build(window, cx))
+            .child(icons::ui("list-filter", px(13.), if active || open { style::text() } else { style::muted() }))
+            .when(active, |d| d.child(div().max_w(px(80.)).truncate().child(label)))
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.new_session_menu = false;
@@ -2591,6 +2893,8 @@ impl ProjectView {
                                 .bg(style::panel())
                                 .shadow_lg()
                                 .text_color(style::text())
+                                .child(self.group_by_items(cx))
+                                .child(div().my_1().h(px(1.)).bg(style::border()))
                                 .child(item("sf-all".into(), "All".into(), DateFilter::All, cx))
                                 .child(item("sf-today".into(), "Today".into(), DateFilter::Today, cx))
                                 .child(item("sf-yesterday".into(), "Yesterday".into(), DateFilter::Yesterday, cx))
@@ -2650,160 +2954,176 @@ impl ProjectView {
             .into_any_element()
     }
 
-    /// One row of the open-sessions list.
-    fn session_row(&self, i: usize, tab: &Tab, now: Instant, cx: &mut Context<Self>) -> Option<AnyElement> {
-                                let (harness, title, status_line, badge, worktree, accent_color, can_rename, uid): (
-                                    Harness,
-                                    SharedString,
-                                    String,
-                                    SessionBadge,
-                                    Option<String>,
-                                    Option<u32>,
-                                    bool,
-                                    String,
-                                ) = match &tab.kind {
-                                    TabKind::Terminal { view, harness, worktree, custom_name, custom_color, .. } => {
-                                        let t = view.read(cx);
-                                        let uid = t.uid.clone();
-                                        let (status, badge) = terminal_status(t, now, self.unseen_done.contains(&uid));
-                                        let title = custom_name
-                                            .as_ref()
-                                            .filter(|s| !s.is_empty())
-                                            .map(|s| SharedString::from(s.clone()))
-                                            .unwrap_or_else(|| t.auto_title());
-                                        let when = ago(t.last_activity_at());
-                                        (*harness, title, format!("{status} · {when}"), badge, worktree.clone(), *custom_color, true, uid)
-                                    }
-                                    TabKind::Chat { view, harness } => {
-                                        let v = view.read(cx);
-                                        let uid = v.uid.clone();
-                                        let (status, badge) = chat_status(v, self.unseen_done.contains(&uid));
-                                        let title = v
-                                            .title
-                                            .clone()
-                                            .or_else(|| v.first_prompt().map(|p| crate::lines::short(p, 40)))
-                                            .unwrap_or_else(|| format!("{} · chat", harness.label()));
-                                        (*harness, title.into(), format!("chat · {status}"), badge, None, None, false, uid)
-                                    }
-                                    _ => return None,
-                                };
-                                let tab_id = tab.id;
-                                let pr = self.session_prs.get(&uid).copied().map(|n| {
-                                    let conflicts = self.open_prs().iter().find(|p| p.number == n).is_some_and(|p| p.has_conflicts());
-                                    (n, conflicts)
-                                });
-                                let dragged = DraggedSession { uid, title: title.clone() };
+    /// Una sesión abierta en la barra: título y estado arriba, detalles abajo.
+    /// Una sesión en un renglón (dos si hay algo que contar). `last`: las ramas de las que
+    /// cuelga en el árbol; `more`: de ella cuelgan otras.
+    fn session_row(&self, i: usize, tab: &Tab, now: Instant, last: &[bool], more: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let info = self.session_info(tab, now, cx)?;
+        let tab_id = tab.id;
+        let badge = info.badge;
+        let can_rename = info.can_rename;
+        let title = info.title.clone();
+        let pr = self.session_prs.get(&info.uid).copied().map(|n| {
+            let conflicts = self.git.prs.as_ref().and_then(|p| p.as_ref().ok()).is_some_and(|prs| prs.iter().any(|p| p.number == n && p.has_conflicts()));
+            (n, conflicts)
+        });
+        let dragged = DraggedSession { uid: info.uid.clone(), title: title.clone() };
         let selected = self.shown_session == Some(tab_id);
+        let unseen = badge == SessionBadge::Done;
+        let section = self.section_of(&info.uid, badge);
+        let shelved = matches!(section, triage::Section::Snoozed | triage::Section::Settled);
+        let busy = matches!(badge, SessionBadge::Working | SessionBadge::NeedsYou);
+        let menu = self.row_menu.filter(|(id, _)| *id == tab_id).map(|(_, m)| m);
         let group: SharedString = format!("session-row-{tab_id}").into();
-        let tip: SharedString = match &worktree {
-            Some(w) => format!("{title}\n{status_line} · worktree {w}").into(),
-            None => format!("{title}\n{status_line}").into(),
+        let doing = self.session_doing(tab, &info, selected, cx);
+        let when = self.session_when(tab, &info, cx);
+        let tip: SharedString = {
+            let mut tip = format!("{title}\n{}", info.status);
+            if let Some(branch) = self.branch_label(&info) {
+                tip.push_str(&format!(" · {branch}"));
+            }
+            if info.changed != (0, 0) {
+                tip.push_str(&format!(" · +{} −{}", info.changed.0, info.changed.1));
+            }
+            tip.into()
         };
-        let _ = accent_color;
+        let uid = info.uid.clone();
+        let action = |id: &'static str, icon: &'static str, tip: &'static str| {
+            div()
+                .id((id, tab_id))
+                .p_0p5()
+                .rounded_sm()
+                .hover(|d| d.bg(style::bg()))
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .child(icons::ui(icon, px(12.), style::muted()))
+                // El clic es del botón: la fila no se abre.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
         let row = h_flex()
-                .id(("session", tab_id))
-                .relative()
-                .group(group.clone())
-                .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .when(selected, |d| d.bg(style::panel_hover()))
-                .hover(|d| d.bg(style::panel_hover()))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .child(div().flex_none().child(harness_badge(harness)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .text_color(if selected { style::text() } else { style::muted() })
-                        .child(title),
-                )
-                .when_some(pr, |d, (n, conflicts)| {
-                    d.child(
+            .id(("session", tab_id))
+            .relative()
+            .group(group.clone())
+            .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+            .gap_1p5()
+            .pl(px(8. + session_tree::INDENT * last.len() as f32))
+            .pr_2()
+            .py(px(2.))
+            .items_start()
+            .rounded_md()
+            .cursor_pointer()
+            .children(session_tree::branches(last, true))
+            .when(selected || menu.is_some(), |d| d.bg(style::panel_hover()))
+            .hover(|d| d.bg(style::panel_hover()))
+            .when(menu.is_none(), |d| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+            // A la izquierda, cómo va (si hay algo que decir); a la derecha, el último agente que se usó.
+            .children(
+                status_mark(tab_id, badge, info.status == "error")
+                    .map(|mark| div().w(px(13.)).h(px(20.)).flex_none().flex().items_center().justify_center().child(mark)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
                         h_flex()
-                            .id(("session-pr", tab_id))
-                            .flex_none()
-                            .gap_0p5()
+                            .gap_1p5()
                             .items_center()
-                            .text_xs()
-                            .text_color(style::muted())
-                            .cursor_pointer()
-                            .hover(|d| d.text_color(style::text()))
-                            .child(icons::ui("git-pull-request", px(11.), style::muted()))
-                            .child(format!("{n}"))
-                            .when(conflicts, |d| d.child(icons::ui("git-merge-conflict", px(10.), style::muted())))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.open_pr(n, window, cx);
-                            })),
-                    )
-                })
-                // Indicador de estado; al pasar el mouse deja lugar a renombrar / cerrar.
-                .child(status_dot(tab_id, badge, group.clone()))
-                .child(
-                    h_flex()
-                        .absolute()
-                        .right(px(4.))
-                        .top_0()
-                        .bottom_0()
-                        .px_1()
-                        .gap_0p5()
-                        .items_center()
-                        .bg(style::panel_hover())
-                        .invisible()
-                        .group_hover(group, |s| s.visible())
-                        .when(can_rename, |d| {
-                            d.child(
+                            .child(
                                 div()
-                                    .id(("session-rename", tab_id))
-                                    .p_0p5()
-                                    .rounded_sm()
-                                    .hover(|d| d.bg(style::bg()))
-                                    .child(icons::ui("pencil", px(11.), style::faint()))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_rename_modal(tab_id, window, cx);
-                                    })),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .when(unseen, |d| d.font_weight(FontWeight::MEDIUM))
+                                    .text_color(if selected || unseen || busy { style::text() } else { style::muted() })
+                                    .child(title),
                             )
+                            .when_some(pr, |d, (n, conflicts)| {
+                                d.child(
+                                    h_flex()
+                                        .id(("session-pr", tab_id))
+                                        .flex_none()
+                                        .gap_0p5()
+                                        .items_center()
+                                        .text_xs()
+                                        .text_color(style::muted())
+                                        .cursor_pointer()
+                                        .hover(|d| d.text_color(style::text()))
+                                        .child(icons::ui("git-pull-request", px(11.), style::muted()))
+                                        .child(format!("{n}"))
+                                        .when(conflicts, |d| d.child(icons::ui("git-merge-conflict", px(10.), style::muted())))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_pr(n, window, cx);
+                                        })),
+                                )
+                            })
+                            // Trabaja en otra rama; en la que está abierta, el nombre va debajo.
+                            .when(!selected && self.own_branch(&info).is_some(), |d| d.child(icons::ui("git-branch", px(11.), style::faint())))
+                            .child(small_badge(info.harness, px(13.)))
+                            .child(div().flex_none().min_w(px(22.)).text_right().text_size(px(11.)).text_color(style::faint()).child(when)),
+                    )
+                    .children(doing),
+            )
+            .child(
+                h_flex()
+                    .absolute()
+                    .right(px(4.))
+                    .top(px(2.))
+                    .px_1()
+                    .gap_0p5()
+                    .items_center()
+                    .rounded_sm()
+                    .bg(style::panel_hover())
+                    .invisible()
+                    .group_hover(group, |s| s.visible())
+                    .map(|d| {
+                        if shelved {
+                            let tip = if section == triage::Section::Snoozed { "Wake now" } else { "Un-settle" };
+                            return d.child(action("session-wake", "undo-2", tip).on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.unshelve(&uid, cx);
+                            })));
+                        }
+                        d.child(action("session-snooze", "clock", "Snooze").on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_row_menu(tab_id, triage::RowMenu::Snooze, window, cx);
+                        })))
+                        .when(!busy, |d| {
+                            d.child(action("session-settle", "circle-check", "Settle: done with this one").on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.settle(&uid, cx);
+                            })))
                         })
-                        .child(
-                            div()
-                                .id(("session-close", tab_id))
-                                .p_0p5()
-                                .rounded_sm()
-                                .hover(|d| d.bg(style::bg()))
-                                .child(icons::ui("x", px(12.), style::faint()))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.close_tab(i, window, cx);
-                                })),
-                        ),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                        if can_rename && ev.click_count >= 2 {
-                            this.open_rename_modal(tab_id, window, cx);
-                        } else {
-                            this.activate(i, window, cx);
-                        }
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, _, window, cx| {
-                        if can_rename {
-                            this.open_rename_modal(tab_id, window, cx);
-                        }
-                    }),
-                )
-                .into_any_element();
-        Some(self.with_subagents(row, i, tab, cx))
+                    })
+                    .child(action("session-close", "x", "Close").on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_session(tab_id, window, cx);
+                    }))),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    if can_rename && ev.click_count >= 2 {
+                        this.open_rename_modal(tab_id, window, cx);
+                    } else {
+                        this.activate(i, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, window, cx| this.open_row_menu(tab_id, triage::RowMenu::Actions, window, cx)),
+            )
+            .when_some(menu, |d, menu| {
+                d.child(deferred(div().absolute().top(px(28.)).right_0().child(self.row_menu_popup(tab_id, &info, menu, cx))).with_priority(1))
+            })
+            .into_any_element();
+        let row = self.with_subagents(row, i, tab, last, more, cx);
+        // Al cambiar de grupo entra con un fundido corto en su sitio nuevo.
+        let id = SharedString::from(format!("row-in-{tab_id}-{section:?}"));
+        Some(crate::motion::fade_in(div().child(row), id, crate::motion::FAST).into_any_element())
     }
 
     /// Subagentes visibles de una sesión (corriendo, o terminados hace menos de 2 min).
@@ -2821,12 +3141,15 @@ impl ProjectView {
     }
 
     /// Debajo de la sesión: una línea plegable con sus subagentes.
-    fn with_subagents(&self, row: AnyElement, i: usize, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
+    fn with_subagents(&self, row: AnyElement, i: usize, tab: &Tab, last: &[bool], more: bool, cx: &mut Context<Self>) -> AnyElement {
         let subs = self.session_subagents(tab, cx);
         if subs.is_empty() {
             return row;
         }
         let tab_id = tab.id;
+        // Las líneas del árbol siguen de largo junto a estas filas.
+        let indent = session_tree::INDENT * last.len() as f32;
+        let lines = || session_tree::branches(&[last, &[!more]].concat(), false);
         let uid = match &tab.kind {
             TabKind::Terminal { view, .. } => view.read(cx).uid.clone(),
             TabKind::Chat { view, .. } => view.read(cx).uid.clone(),
@@ -2849,9 +3172,11 @@ impl ProjectView {
             .child(
                 h_flex()
                     .id(("subagents", tab_id))
-                    .pl(px(32.))
+                    .relative()
+                    .children(lines())
+                    .pl(px(26. + indent))
                     .pr_2()
-                    .py_0p5()
+                    .py(px(1.))
                     .gap_1()
                     .items_center()
                     .rounded_md()
@@ -2889,9 +3214,11 @@ impl ProjectView {
                     let doing = a.doing.clone().filter(|_| a.running());
                     h_flex()
                         .id(SharedString::from(format!("subagent-{tab_id}-{k}")))
-                        .pl(px(44.))
+                        .relative()
+                        .children(lines())
+                        .pl(px(38. + indent))
                         .pr_2()
-                        .py_0p5()
+                        .py(px(1.))
                         .gap_1p5()
                         .items_center()
                         .rounded_md()
@@ -2917,7 +3244,7 @@ impl ProjectView {
                         }))
                         .into_any_element()
                 }))
-                .when(more > 0, |d| d.child(div().pl(px(44.)).text_xs().text_color(style::faint()).child(format!("+{more} more"))))
+                .when(more > 0, |d| d.child(div().relative().children(lines()).pl(px(38. + indent)).text_xs().text_color(style::faint()).child(format!("+{more} more"))))
             })
             .into_any_element()
     }
@@ -2973,7 +3300,7 @@ impl ProjectView {
                     .cursor_pointer()
                     .hover(|d| d.bg(style::panel_hover()))
                     .tooltip(|window, cx| Tooltip::new("New session").build(window, cx))
-                    .child(icons::ui("plus", px(15.), style::accent()))
+                    .child(icons::ui("plus", px(15.), style::text()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.left_collapsed = false;
                         this.new_session_menu = true;
@@ -3022,27 +3349,44 @@ impl ProjectView {
 
         v_flex()
             .size_full()
-            .border_r_1()
-            .border_color(style::border())
             .bg(style::panel())
             .child(
                 v_flex()
-                    .px_3()
-                    .pt_3()
-                    .gap_2()
+                    .px_2()
+                    .pt_2()
+                    .gap_0p5()
                     .child(
                         h_flex()
-                            .pl_2()
-                            .gap_1()
+                            .gap_0p5()
                             .items_center()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(style::faint())
-                                    .child(if showing_archived { "ARCHIVED" } else { "SESSIONS" }),
+                                h_flex()
+                                    .id("new-session-btn")
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded_md()
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .when(self.new_session_menu, |d| d.bg(style::panel_hover()))
+                                    .hover(|d| d.bg(style::panel_hover()))
+                                    .child(icons::ui("square-pen", px(14.), style::muted()))
+                                    .child(div().truncate().child("New session"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_session_line = None;
+                                        this.new_session_menu = !this.new_session_menu && !this.menu_just_closed();
+                                        cx.notify();
+                                    }))
+                                    // Lista de agentes flotando debajo.
+                                    .when(self.new_session_menu, |d| {
+                                        d.child(deferred(div().absolute().top_full().left_0().mt_1().child(self.agent_menu(None, cx))).with_priority(1))
+                                    }),
                             )
                             .when(!showing_archived, |d| d.child(self.session_filter_button(cx)))
-                            .child(div().flex_1())
                             .child(
                                 div()
                                     .id("session-search-btn")
@@ -3052,7 +3396,7 @@ impl ProjectView {
                                     .when(search_open || has_query, |d| d.bg(style::panel_hover()))
                                     .hover(|d| d.bg(style::panel_hover()))
                                     .tooltip(|window, cx| Tooltip::new("Search sessions").build(window, cx))
-                                    .child(icons::ui("search", px(13.), if search_open || has_query { style::accent() } else { style::muted() }))
+                                    .child(icons::ui("search", px(13.), if search_open || has_query { style::text() } else { style::muted() }))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.session_search_open = !this.session_search_open;
                                         if this.session_search_open {
@@ -3077,12 +3421,12 @@ impl ProjectView {
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(if showing_archived { "Back to active sessions" } else { "View archived sessions" }).build(window, cx)
                                     })
-                                    .child(icons::ui("archive", px(13.), if showing_archived { style::accent() } else { style::muted() }))
+                                    .child(icons::ui("archive", px(13.), if showing_archived { style::text() } else { style::muted() }))
                                     .when(archived_count > 0, |d| {
                                         d.child(
                                             div()
                                                 .text_xs()
-                                                .text_color(if showing_archived { style::accent() } else { style::faint() })
+                                                .text_color(if showing_archived { style::text() } else { style::faint() })
                                                 .child(archived_count.to_string()),
                                         )
                                     })
@@ -3093,27 +3437,6 @@ impl ProjectView {
                                         this.session_filter_menu = false;
                                         cx.notify();
                                     })),
-                            )
-                            .child(
-                                div()
-                                    .id("new-session-btn")
-                                    .p_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .when(self.new_session_menu, |d| d.bg(style::panel_hover()))
-                                    .hover(|d| d.bg(style::panel_hover()))
-                                    .tooltip(|window, cx| Tooltip::new("New session").build(window, cx))
-                                    .relative()
-                                    .child(icons::ui("plus", px(14.), style::muted()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.new_session_line = None;
-                                        this.new_session_menu = !this.new_session_menu && !this.menu_just_closed();
-                                        cx.notify();
-                                    }))
-                                    // Lista de agentes flotando debajo del +.
-                                    .when(self.new_session_menu, |d| {
-                                        d.child(deferred(div().absolute().top_full().right_0().mt_1().child(self.agent_menu(None, cx))).with_priority(1))
-                                    }),
                             ),
                     )
                     .when(search_open, |d| {
@@ -3129,7 +3452,7 @@ impl ProjectView {
                                         cx.notify();
                                     }
                                 }))
-                                .child(div().flex_1().min_w_0().child(Input::new(&self.session_search)))
+                                .child(div().flex_1().min_w_0().child(Input::new(&self.session_search).appearance(false)))
                                 .child(
                                     div()
                                         .id("session-search-clear")
@@ -3150,26 +3473,30 @@ impl ProjectView {
             )
             .child(
                 v_flex()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .px_3()
+                    .px_2()
                     .pt_1()
-                    .pb_3()
                     .gap_1()
                     .when(
                         !showing_archived && !self.tabs.iter().any(|t| matches!(t.kind, TabKind::Terminal { .. } | TabKind::Chat { .. })),
                         |d| d.child(div().px_2().text_xs().text_color(style::faint()).child("No open sessions")),
                     )
                     .child(
-                        div().id("open-sessions").flex_1().overflow_y_scroll().child(
-                            v_flex().gap_1().children(if showing_archived {
+                        div().id("open-sessions").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.sessions_scroll).child(
+                            v_flex().when(showing_archived, |d| d.gap_1()).children(if showing_archived {
                                 self.archived_sessions_list(cx)
+                            } else if self.group_by_line {
+                                self.sessions_tree(now, cx)
                             } else {
-                                self.grouped_sessions(now, cx)
+                                self.sessions_by_status(now, cx)
                             }),
                         ),
-                    ),
+                    )
+                    .child(right_panel::more_below(&self.sessions_scroll, style::panel())),
             )
+            .children(self.undo_bar(cx))
             .when(!self.previous.is_empty(), |d| {
                 let expanded = self.previous_expanded;
                 d.child(
@@ -3256,7 +3583,7 @@ impl ProjectView {
                                                 .child(div().text_sm().truncate().child(title))
                                                 .child(div().text_xs().truncate().text_color(style::faint()).child(detail)),
                                         )
-                                        .child(div().flex_none().text_xs().text_color(style::accent()).child("Resume"))
+                                        .child(div().flex_none().text_xs().text_color(style::text()).child("Resume"))
                                         .on_click(cx.listener(move |this, _, window, cx| this.resume(i, window, cx))),
                                 )
                             }))
@@ -3285,15 +3612,15 @@ impl ProjectView {
                 .bg(style::accent_alpha(0.1))
                 .border_b_1()
                 .border_color(style::accent_alpha(0.3))
-                .child(icons::ui("locate-fixed", px(12.), style::accent()))
-                .child(div().text_color(style::accent()).child(format!("Following {label}{}", if working { " · working" } else { "" })))
+                .child(icons::ui("locate-fixed", px(12.), style::text()))
+                .child(div().text_color(style::muted()).child(format!("Following {label}{}", if working { " · working" } else { "" })))
                 .child(div().flex_1())
                 .child(
                     div()
                         .id("follow-back")
                         .cursor_pointer()
                         .text_color(style::text())
-                        .hover(|d| d.text_color(style::accent()))
+                        .hover(|d| d.text_color(style::muted()))
                         .child("Back to chat")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             back.update(cx, |c, cx| c.set_follow(false, cx));
@@ -3318,182 +3645,6 @@ impl ProjectView {
                 )
                 .into_any_element(),
         )
-    }
-
-    fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = Instant::now();
-        h_flex()
-            .id("tabs")
-            .h(px(36.))
-            .flex_none()
-            .overflow_x_scroll()
-            .border_b_1()
-            .border_color(style::border())
-            .bg(style::panel())
-            // Sessions (terminals and chats) live in the left sidebar, not here.
-            .children(self.tabs.iter().enumerate().filter(|(_, t)| !is_session(&t.kind)).map(|(i, tab)| {
-                let active = self.shown_doc == Some(tab.id);
-                let tab_id = tab.id;
-                let (icon, status, title, dirty, accent_color, can_rename): (
-                    AnyElement,
-                    Option<Hsla>,
-                    SharedString,
-                    bool,
-                    Option<u32>,
-                    bool,
-                ) = match &tab.kind {
-                    TabKind::Terminal { view, harness, custom_name, custom_color, .. } => {
-                        let t = view.read(cx);
-                        let (_, badge) = terminal_status(t, now, self.unseen_done.contains(&t.uid));
-                        let title = custom_name
-                            .as_ref()
-                            .filter(|s| !s.is_empty())
-                            .map(|s| SharedString::from(s.clone()))
-                            .unwrap_or_else(|| t.auto_title());
-                        (harness_badge(*harness), Some(badge.dot_color()), title, false, *custom_color, true)
-                    }
-                    TabKind::File(f) => {
-                        let f = f.read(cx);
-                        (icons::ui("file", px(14.), style::muted()).into_any_element(), None, f.title().into(), f.dirty, None, false)
-                    }
-                    TabKind::Diff(d) => (
-                        icons::ui("git-compare", px(14.), style::accent()).into_any_element(),
-                        None,
-                        d.read(cx).title.clone(),
-                        false,
-                        None,
-                        false,
-                    ),
-                    TabKind::Conflicts(_) => (
-                        icons::ui("git-merge-conflict", px(14.), style::bad()).into_any_element(),
-                        None,
-                        "Merge Conflicts".into(),
-                        false,
-                        Some(0xf87171),
-                        false,
-                    ),
-                    TabKind::Search(_) => {
-                        (icons::ui("search", px(14.), style::accent()).into_any_element(), None, "Search".into(), false, None, false)
-                    }
-                    TabKind::Review(r) => (
-                        icons::ui("list-checks", px(14.), style::accent()).into_any_element(),
-                        None,
-                        r.read(cx).title.clone(),
-                        false,
-                        None,
-                        false,
-                    ),
-                    TabKind::Pr(v) => (
-                        icons::ui("git-pull-request", px(14.), style::accent()).into_any_element(),
-                        None,
-                        format!("PR #{}", v.read(cx).number).into(),
-                        false,
-                        None,
-                        false,
-                    ),
-                    TabKind::Canvas(v) => {
-                        (icons::ui("shapes", px(14.), style::accent()).into_any_element(), None, v.read(cx).title(), false, None, false)
-                    }
-                    TabKind::Preview(v) => {
-                        (icons::ui("globe", px(14.), style::accent()).into_any_element(), None, v.read(cx).title(), false, None, false)
-                    }
-                    TabKind::Chat { view, harness } => {
-                        let v = view.read(cx);
-                        let (_, badge) = chat_status(v, self.unseen_done.contains(&v.uid));
-                        let title = v
-                            .title
-                            .clone()
-                            .or_else(|| v.first_prompt().map(str::to_string))
-                            .map(|t| crate::lines::short(&t, 28))
-                            .unwrap_or_else(|| format!("{} · chat", harness.label()));
-                        (harness_badge(*harness), Some(badge.dot_color()), title.into(), false, None, false)
-                    }
-                };
-                h_flex()
-                    .id(("tab", tab_id))
-                    .h_full()
-                    .px_3()
-                    .gap_2()
-                    .max_w(px(240.))
-                    .text_sm()
-                    .cursor_pointer()
-                    .border_r_1()
-                    .border_color(style::border())
-                    .when_some(accent_color, |d, c| d.border_t_2().border_color(style::lane(c)))
-                    .text_color(if active { style::text() } else { style::muted() })
-                    .when(active, |d| d.bg(style::bg()))
-                    .hover(|d| d.text_color(style::text()))
-                    .child(icon)
-                    .when_some(status, |d, c| d.child(div().size(px(6.)).flex_none().rounded_full().bg(c)))
-                    .child(div().truncate().child(title))
-                    .when(dirty, |d| d.child(div().text_color(style::accent()).child("●")))
-                    .child(
-                        div()
-                            .id(("close", tab_id))
-                            .flex_none()
-                            .p_0p5()
-                            .rounded_sm()
-                            .hover(|d| d.bg(style::panel_hover()))
-                            .child(icons::ui("x", px(12.), style::faint()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_tab(i, window, cx);
-                            })),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            if can_rename && ev.click_count >= 2 {
-                                this.open_rename_modal(tab_id, window, cx);
-                            } else {
-                                this.activate(i, window, cx);
-                            }
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, _, window, cx| {
-                            if can_rename {
-                                this.open_rename_modal(tab_id, window, cx);
-                            }
-                        }),
-                    )
-            }))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .id("open-browser")
-                    .flex_none()
-                    .ml_2()
-                    .p_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(style::panel_hover()))
-                    .tooltip(|window, cx| Tooltip::new(if cfg!(target_os = "macos") { "Browser (⌘⇧B)" } else { "Browser (Ctrl+Shift+B)" }).build(window, cx))
-                    .child(icons::ui("globe", px(14.), style::muted()))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_browser(window, cx))),
-            )
-            .when(self.shown_session.is_some(), |d| {
-                d.child(
-                    div()
-                        .id("close-doc-pane")
-                        .flex_none()
-                        .mx_2()
-                        .p_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(style::panel_hover()))
-                        .tooltip(|window, cx| Tooltip::new("Hide this side (tabs stay open)").build(window, cx))
-                        .child(icons::ui("panel-right-close", px(14.), style::muted()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.doc_hidden = true;
-                            if let Some(i) = this.shown_session.and_then(|id| this.tabs.iter().position(|t| t.id == id)) {
-                                this.active = Some(i);
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
     }
 
     fn tab_view(kind: &TabKind) -> AnyElement {
@@ -3529,6 +3680,10 @@ impl ProjectView {
         if self.shown_doc.is_some_and(|id| !self.tabs.iter().any(|t| t.id == id)) {
             self.shown_doc = self.tabs.iter().rev().find(|t| !is_session(&t.kind)).map(|t| t.id);
         }
+        // Sin conversación al lado no hay de dónde volver a mostrarlo.
+        if !self.has_chat_side() {
+            self.doc_hidden = false;
+        }
         // Al mostrar la sesión, se quita el aviso verde de "ya quedó listo".
         if self.visible {
             if let Some(id) = self.shown_session {
@@ -3539,14 +3694,7 @@ impl ProjectView {
 
     fn center(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.shown_session.and_then(|id| self.tabs.iter().position(|t| t.id == id));
-        let doc = self.shown_doc.filter(|_| !self.doc_hidden).and_then(|id| self.tabs.iter().position(|t| t.id == id));
-        let doc_pane = doc.map(|i| {
-            v_flex()
-                .size_full()
-                .min_w_0()
-                .child(self.tab_bar(cx))
-                .child(tab_in(&self.tabs[i], div().flex_1().min_h_0().child(Self::tab_view(&self.tabs[i].kind))))
-        });
+        let doc_pane = self.visible_doc().map(|i| self.doc_pane(i, cx));
         let session_pane = session.map(|i| {
             div()
                 .id("session-pane")
@@ -3567,6 +3715,7 @@ impl ProjectView {
         let content = match (session_pane, doc_pane) {
             (Some(s), Some(d)) => h_resizable("center-split")
                 .with_state(&self.center_split)
+                .with_handle_appearance(right_panel::quiet_handle())
                 .child(resizable_panel().size_range(px(320.)..Pixels::MAX).child(s))
                 .child(resizable_panel().size_range(px(280.)..Pixels::MAX).child(d))
                 .into_any_element(),
@@ -3574,7 +3723,6 @@ impl ProjectView {
             (None, Some(d)) => d.into_any_element(),
             (None, None) => v_flex()
                 .size_full()
-                .when(self.tabs.iter().any(|t| !is_session(&t.kind)), |d| d.child(self.tab_bar(cx)))
                 .child(div().flex_1().min_h_0().child(self.empty_state(cx)))
                 .into_any_element(),
         };
@@ -3692,11 +3840,6 @@ impl ProjectView {
     }
 
     /// Right-panel tabs not hidden in Settings.
-    fn visible_panels(&self, cx: &App) -> Vec<SidePanel> {
-        let hidden = &state::get(cx).settings.hidden_panels;
-        SidePanel::ALL.into_iter().filter(|p| !hidden.iter().any(|h| h == p.key())).collect()
-    }
-
     fn pr_merge_method(&self, cx: &App) -> PrMergeMethod {
         match state::get(cx).settings.pr_merge_method.as_str() {
             "squash" => PrMergeMethod::Squash,
@@ -3705,504 +3848,10 @@ impl ProjectView {
         }
     }
 
-    fn right_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let counts: HashMap<SidePanel, usize> = HashMap::from([
-            (SidePanel::Changes, self.git.changes.len()),
-            (SidePanel::Branches, self.git.branches.len()),
-            (SidePanel::Prs, self.git.prs.as_ref().and_then(|p| p.as_ref().ok()).map_or(0, |p| p.len())),
-            (SidePanel::Actions, self.actions.read(cx).running_count()),
-        ]);
-
-        let top_toolbar = h_flex()
-            .px_2()
-            .py_1p5()
-            .gap_1()
-            .border_b_1()
-            .border_color(style::border())
-            .children(self.visible_panels(cx).into_iter().map(|p| {
-                let selected = self.panel == Some(p);
-                let count = counts.get(&p).copied().unwrap_or(0);
-                let tip: SharedString = p.label().into();
-                h_flex()
-                    .id(SharedString::from(format!("panel-{}", p.label())))
-                    .flex_1()
-                    .justify_center()
-                    .items_center()
-                    .gap_1()
-                    .py_1()
-                    .rounded_md()
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(style::panel_hover()))
-                    .hover(|d| d.bg(style::panel_hover()))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .child(icons::ui(p.icon(), px(15.), if selected { style::accent() } else { style::muted() }))
-                    .when(count > 0 && p != SidePanel::Files && p != SidePanel::Graph, |d| {
-                        d.child(div().text_color(style::accent()).child(count.to_string()))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_panel(p, cx)))
-            }));
-
-        let panel_content = self.panel.map(|p| {
-            v_flex()
-                .size_full()
-                .when_some(self.git.branch.clone(), |d, b| {
-                    d.child(
-                        h_flex()
-                            .px_3()
-                            .py_1p5()
-                            .gap_1p5()
-                            .items_center()
-                            .text_xs()
-                            .border_b_1()
-                            .border_color(style::border())
-                            .child(icons::ui("git-branch", px(12.), style::muted()))
-                            .child(div().text_color(style::accent()).truncate().child(b)),
-                    )
-                })
-                .child(div().flex_1().min_h_0().child(match p {
-                    SidePanel::Files => self.tree.clone().into_any_element(),
-                    SidePanel::Changes => self.changes_panel(cx).into_any_element(),
-                    SidePanel::Branches => self.branches_panel(cx).into_any_element(),
-                    SidePanel::Prs => self.prs_panel(cx).into_any_element(),
-                    SidePanel::Actions => self.actions.clone().into_any_element(),
-                    SidePanel::Graph => self.graph_panel(cx).into_any_element(),
-                    SidePanel::Artifacts => self.artifacts_panel(cx).into_any_element(),
-                }))
-        });
-        // El mini mapa puede redimensionarse con divisor, colapsarse o expandirse en todo el panel derecho.
-        let mini_map = self.mini_map(cx);
-        let map_height = state::get(cx).right_map_height.unwrap_or(200.).clamp(90., 520.);
-        let top_content = match (panel_content, self.mini_map_collapsed) {
-            (Some(panel), false) => div()
-                .size_full()
-                .child(
-                    v_resizable("right-map-split")
-                        .with_state(&self.right_map_split)
-                        .child(resizable_panel().child(panel))
-                        .child(
-                            resizable_panel()
-                                .size(px(map_height))
-                                .size_range(px(90.)..px(520.))
-                                .child(mini_map),
-                        ),
-                )
-                .into_any_element(),
-            (Some(panel), true) => v_flex()
-                .size_full()
-                .child(div().flex_1().min_h_0().child(panel))
-                .child(mini_map)
-                .into_any_element(),
-            (None, false) => div().size_full().child(mini_map).into_any_element(),
-            (None, true) => v_flex()
-                .size_full()
-                .justify_between()
-                .child(div().p_3().text_xs().text_color(style::faint()).child("Click an icon above to open a section."))
-                .child(mini_map)
-                .into_any_element(),
-        };
-
-        let show_terms = !self.right_terminals.is_empty() && !self.right_terminals_collapsed;
-        let bottom_height = state::get(cx).right_bottom_height.unwrap_or(240.).clamp(120., 600.);
-
-        v_flex()
-            .size_full()
-            .border_l_1()
-            .border_color(style::border())
-            .bg(style::panel())
-            .child(top_toolbar)
-            .child(div().flex_1().min_h_0().map(|d| match self.right_expanded {
-                Some(RightExpanded::Map) => d.child(self.mini_map(cx)),
-                Some(RightExpanded::Terminals) if !self.right_terminals.is_empty() => d.child(self.right_terminal_zone(cx)),
-                _ if show_terms => d.child(
-                    v_resizable("right-split")
-                        .with_state(&self.right_split)
-                        .child(resizable_panel().child(top_content))
-                        .child(
-                            resizable_panel()
-                                .size(px(bottom_height))
-                                .size_range(px(120.)..px(600.))
-                                .child(self.right_terminal_zone(cx)),
-                        ),
-                ),
-                _ => d.child(v_flex().size_full().child(div().flex_1().min_h_0().child(top_content)).child(self.right_terminal_bar(cx))),
-            }))
-    }
-
-    fn right_terminal_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let empty = self.right_terminals.is_empty();
-        let collapsed = self.right_terminals_collapsed;
-        let expanded = self.right_expanded == Some(RightExpanded::Terminals);
-        h_flex()
-            .id("right-term-bar")
-            .h(px(32.))
-            .flex_none()
-            .px_2()
-            .gap_1()
-            .items_center()
-            .border_t_1()
-            .border_color(style::border())
-            .bg(style::panel())
-            .cursor_pointer()
-            .when(empty || collapsed, |d| d.hover(|d| d.bg(style::panel_hover())))
-            .on_click(cx.listener(|this, _, window, cx| {
-                if this.right_terminals.is_empty() {
-                    this.open_right_terminal(window, cx);
-                } else if this.right_terminals_collapsed {
-                    this.right_terminals_collapsed = false;
-                    if let Some(rt) = this.active_right_terminal.and_then(|i| this.right_terminals.get(i)) {
-                        let h = rt.view.read(cx).focus_handle(cx);
-                        window.focus(&h, cx);
-                    }
-                    cx.notify();
-                }
-            }))
-            .when(!empty, |d| {
-                d.child(
-                    div()
-                        .id("right-term-toggle")
-                        .flex_none()
-                        .p_0p5()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(style::panel_hover()))
-                        .tooltip(move |window, cx| Tooltip::new(if collapsed { "Show terminals" } else { "Collapse terminals" }).build(window, cx))
-                        .child(icons::ui(if collapsed { "chevron-right" } else { "chevron-down" }, px(12.), style::muted()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.right_terminals_collapsed = !this.right_terminals_collapsed;
-                            if this.right_terminals_collapsed && this.right_expanded == Some(RightExpanded::Terminals) {
-                                this.right_expanded = None;
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
-            .child(icons::ui("terminal", px(13.), style::muted()))
-            .child(
-                h_flex()
-                    .id("right-term-tabs")
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .overflow_x_scroll()
-                    .when(empty, |d| {
-                        d.child(div().text_xs().text_color(style::muted()).child("Terminals"))
-                    })
-                    .children(self.right_terminals.iter().enumerate().map(|(i, rt)| {
-                        let active = self.active_right_terminal == Some(i);
-                        let label = rt.view.read(cx).title.clone().unwrap_or_else(|| rt.view.read(cx).label.clone());
-                        h_flex()
-                            .id(("rterm", rt.id))
-                            .px_1p5()
-                            .py_0p5()
-                            .gap_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .cursor_pointer()
-                            .when(active, |d| d.bg(style::bg()).text_color(style::text()))
-                            .when(!active, |d| d.text_color(style::muted()))
-                            .hover(|d| d.text_color(style::text()))
-                            .child(div().max_w(px(90.)).truncate().child(label))
-                            .child(
-                                div()
-                                    .id(("rterm-close", rt.id))
-                                    .flex_none()
-                                    .hover(|d| d.bg(style::panel_hover()))
-                                    .child(icons::ui("x", px(11.), style::faint()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_right_terminal(i, cx);
-                                    })),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.right_terminals_collapsed = false;
-                                this.active_right_terminal = Some(i);
-                                if let Some(rt) = this.right_terminals.get(i) {
-                                    let h = rt.view.read(cx).focus_handle(cx);
-                                    window.focus(&h, cx);
-                                }
-                                cx.notify();
-                            }))
-                    })),
-            )
-            .when(!empty, |d| {
-                d.child(
-                    div()
-                        .id("right-term-expand")
-                        .flex_none()
-                        .p_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(style::panel_hover()))
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(if expanded { "Restore split" } else { "Expand terminals" }).build(window, cx)
-                        })
-                        .child(icons::ui(if expanded { "arrow-down" } else { "arrow-up" }, px(12.), style::muted()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.right_terminals_collapsed = false;
-                            this.right_expanded = if this.right_expanded == Some(RightExpanded::Terminals) {
-                                None
-                            } else {
-                                Some(RightExpanded::Terminals)
-                            };
-                            cx.notify();
-                        })),
-                )
-            })
-            .child(
-                div()
-                    .id("right-term-new")
-                    .flex_none()
-                    .p_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(style::panel_hover()))
-                    .tooltip(|window, cx| Tooltip::new("New terminal in side panel").build(window, cx))
-                    .child(icons::ui("plus", px(13.), style::muted()))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.open_right_terminal(window, cx);
-                    })),
-            )
-    }
-
-    fn right_terminal_zone(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_view = self.active_right_terminal.and_then(|i| self.right_terminals.get(i)).map(|rt| rt.view.clone());
-        v_flex()
-            .size_full()
-            .bg(style::bg())
-            .child(self.right_terminal_bar(cx))
-            .when_some(active_view, |d, view| d.child(div().flex_1().min_h_0().child(view)))
-    }
-
-    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let latest = self.activity.first();
-        let total_turns: u64 = self.activity.iter().map(|a| a.turns).sum();
-        let total_tokens: u64 = self.activity.iter().map(|a| a.tokens).sum();
-
-        h_flex()
-            .h(px(26.))
-            .flex_none()
-            .px_3()
-            .gap_3()
-            .items_center()
-            .text_xs()
-            .border_t_1()
-            .border_color(style::border())
-            .bg(style::panel())
-            .text_color(style::muted())
-            .when_some(self.git.branch.clone(), |d, b| {
-                d.child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(icons::ui("git-branch", px(12.), style::accent()))
-                        .child(div().text_color(style::text()).child(b)),
-                )
-            })
-            .when_some(latest, |d, row| {
-                // Muestra los logos de todos los agentes con actividad en este proyecto (hasta 4).
-                let mut project_agents: Vec<Agent> = Vec::new();
-                for a in &self.activity {
-                    if !project_agents.contains(&a.agent) {
-                        project_agents.push(a.agent);
-                        if project_agents.len() >= 4 {
-                            break;
-                        }
-                    }
-                }
-                let summary = format!(
-                    "{} · {} resp · {} tok · {}",
-                    style::model_name(&row.model),
-                    total_turns,
-                    human(total_tokens),
-                    ago(row.last),
-                );
-                d.child(
-                    h_flex()
-                        .id("status-activity")
-                        .gap_1p5()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .when(self.activity_open, |d| d.bg(style::panel_hover()).text_color(style::text()))
-                        .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-                        .tooltip(|window, cx| Tooltip::new("Click to view project agent activity").build(window, cx))
-                        .children(project_agents.into_iter().map(|a| icons::logo(icons::agent(a), px(13.))))
-                        .child(summary)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.activity_open = !this.activity_open;
-                            cx.notify();
-                        })),
-                )
-            })
-            .child(div().flex_1())
-            .children(self.limits.iter().enumerate().map(|(i, al)| {
-                let now = jiff::Timestamp::now();
-                let tz = jiff::tz::TimeZone::system();
-                let short_name = match al.agent {
-                    Agent::ClaudeCode => "Claude",
-                    other => other.name(),
-                };
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(p) = &al.primary {
-                    parts.push(format!("{} {:.0}%", p.label, p.used_pct));
-                }
-                if let Some(s) = &al.secondary {
-                    parts.push(format!("{} {:.0}%", s.label, s.used_pct));
-                }
-                let reset = al
-                    .primary
-                    .as_ref()
-                    .or(al.secondary.as_ref())
-                    .and_then(|w| w.resets_at)
-                    .and_then(|ts| kuaky_usage::limits::format_reset(ts, now, &tz));
-                if let Some(r) = &reset {
-                    parts.push(format!("resets {r}"));
-                }
-                let max_used = al.windows().map(|w| w.used_pct).fold(0.0_f64, f64::max);
-                let color = if max_used >= 90.0 {
-                    style::bad()
-                } else if max_used >= 75.0 {
-                    style::warn()
-                } else {
-                    style::muted()
-                };
-                let tip_lines: Vec<String> = al
-                    .windows()
-                    .map(|w| {
-                        let r = w
-                            .resets_at
-                            .and_then(|ts| kuaky_usage::limits::format_reset(ts, now, &tz))
-                            .map(|t| format!(" · resets {t}"))
-                            .unwrap_or_default();
-                        format!("{}: {:.0}% left ({:.0}% used){r}", w.label, w.remaining_pct, w.used_pct)
-                    })
-                    .collect();
-                let tip: SharedString = format!("{} — {}", al.agent.name(), tip_lines.join(" | ")).into();
-                h_flex()
-                    .id(("status-limit", i))
-                    .gap_1()
-                    .items_center()
-                    .text_color(color)
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .child(icons::logo(icons::agent(al.agent), px(12.)))
-                    .child(format!("{short_name} {}", parts.join(" · ")))
-            }))
-            .children({
-                let mut extra: Vec<(Agent, u64, u64)> = self
-                    .today_by_agent
-                    .iter()
-                    .filter(|(a, (turns, tokens))| (*turns > 0 || *tokens > 0) && !self.limits.iter().any(|l| l.agent == **a))
-                    .map(|(a, (turns, tokens))| (*a, *turns, *tokens))
-                    .collect();
-                extra.sort_by_key(|(_, _, tokens)| std::cmp::Reverse(*tokens));
-                extra.into_iter().enumerate().map(|(i, (agent, turns, tokens))| {
-                    let short = match agent {
-                        Agent::Antigravity => "Agy",
-                        Agent::ClaudeCode => "Claude",
-                        Agent::GeminiCli => "Gemini",
-                        other => other.name(),
-                    };
-                    let tip: SharedString = format!(
-                        "{} — {turns} repl{} · {} tokens today",
-                        agent.name(),
-                        if turns == 1 { "y" } else { "ies" },
-                        human(tokens),
-                    )
-                    .into();
-                    h_flex()
-                        .id(("status-agent-today", i))
-                        .gap_1()
-                        .items_center()
-                        .text_color(style::muted())
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .child(icons::logo(icons::agent(agent), px(12.)))
-                        .child(format!("{short} {} today", human(tokens)))
-                })
-            })
-            .child(div().text_color(style::faint()).child(if self.tabs.is_empty() {
-                String::new()
-            } else if self.tabs.len() == 1 {
-                "1 tab".into()
-            } else {
-                format!("{} tabs", self.tabs.len())
-            }))
-    }
-
-    fn activity_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .id("activity-popover")
-            .w(px(340.))
-            .max_h(px(360.))
-            .rounded_xl()
-            .border_1()
-            .border_color(style::border())
-            .bg(style::panel())
-            .shadow_lg()
-            .overflow_hidden()
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .justify_between()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(style::border())
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Project Activity"))
-                    .child(
-                        div()
-                            .id("activity-close")
-                            .p_0p5()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(style::panel_hover()))
-                            .child(icons::ui("x", px(12.), style::muted()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.activity_open = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div().id("activity-list").flex_1().overflow_y_scroll().child(
-                    v_flex()
-                        .p_2()
-                        .gap_1()
-                        .when(self.activity.is_empty(), |d| {
-                            d.child(div().p_2().text_xs().text_color(style::faint()).child("No recorded sessions"))
-                        })
-                        .children(self.activity.iter().take(30).map(|a| {
-                            h_flex()
-                                .gap_2()
-                                .px_2()
-                                .py_1p5()
-                                .rounded_md()
-                                .hover(|d| d.bg(style::panel_hover()))
-                                .child(icons::logo(icons::agent(a.agent), px(18.)))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(div().text_xs().truncate().child(format!(
-                                            "{} · {}",
-                                            style::model_name(&a.model),
-                                            ago(a.last)
-                                        )))
-                                        .child(div().text_xs().text_color(style::faint()).child(format!(
-                                            "{} resp · {} tokens",
-                                            a.turns,
-                                            human(a.tokens)
-                                        ))),
-                                )
-                        })),
-                ),
-            )
+    fn open_all_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo.clone() else { return };
+        let branch = self.git.branch.clone().unwrap_or_default();
+        self.open_diff("Local changes".into(), format!("{branch} · uncommitted"), move || repo.diff_worktree(), window, cx);
     }
 
     fn changes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4219,12 +3868,10 @@ impl ProjectView {
         let has_conflicts = !conflicted.is_empty() || self.git.is_merging;
         div()
             .id("changes")
-            .size_full()
-            .overflow_y_scroll()
+            .w_full()
             .child(
                 v_flex()
-                    .p_2()
-                    .gap_0p5()
+                    .px_1p5()
                     .when(has_conflicts, |d| {
                         let files = conflicted.clone();
                         d.child(
@@ -4299,39 +3946,24 @@ impl ProjectView {
                         )
                     })
                     .when(self.git.changes.is_empty(), |d| d.child(panel_message("No local changes.")))
-                    .when(!self.git.changes.is_empty(), |d| {
-                        d.child(
-                            panel_button("View all changes").on_click(cx.listener(|this, _, window, cx| {
-                                let Some(repo) = this.repo.clone() else { return };
-                                let branch = this.git.branch.clone().unwrap_or_default();
-                                this.open_diff(
-                                    "Local changes".into(),
-                                    format!("{branch} · uncommitted"),
-                                    move || repo.diff_worktree(),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                        )
-                    })
                     .children(self.git.changes.iter().enumerate().map(|(i, c)| {
                         let change = c.clone();
                         let color: Hsla = match c.kind {
                             kuaky_git::ChangeKind::Untracked | kuaky_git::ChangeKind::Added => style::good().into(),
                             kuaky_git::ChangeKind::Deleted | kuaky_git::ChangeKind::Conflicted => style::bad().into(),
-                            _ => style::accent().into(),
+                            _ => style::warn().into(),
                         };
                         let (dir, file) = split_path(&c.path);
                         h_flex()
                             .id(("change", i))
+                            .h(px(22.))
                             .gap_2()
-                            .px_2()
-                            .py_1()
+                            .px_1p5()
                             .rounded_md()
-                            .text_sm()
+                            .text_size(px(12.))
                             .cursor_pointer()
                             .hover(|d| d.bg(style::panel_hover()))
-                            .child(div().w(px(12.)).text_xs().text_color(color).child(c.kind.letter()))
+                            .child(div().w(px(13.)).flex_none().text_center().text_size(px(11.)).text_color(color).child(c.kind.letter()))
                             .child(
                                 h_flex()
                                     .flex_1()
@@ -4358,12 +3990,10 @@ impl ProjectView {
         let worktrees = self.worktree_section(cx);
         div()
             .id("branches")
-            .size_full()
-            .overflow_y_scroll()
+            .w_full()
             .child(
                 v_flex()
-                    .p_2()
-                    .gap_0p5()
+                    .px_1p5()
                     .children(worktrees)
                     .when_some(base.clone(), |d, b| {
                         d.child(div().px_2().pb_1().text_xs().text_color(style::faint()).child(format!("click: diff against {b}")))
@@ -4376,8 +4006,8 @@ impl ProjectView {
                         h_flex()
                             .id(("branch", i))
                             .gap_2()
-                            .px_2()
-                            .py_1()
+                            .px_1p5()
+                            .py_0p5()
                             .rounded_md()
                             .cursor_pointer()
                             .hover(|d| d.bg(style::panel_hover()))
@@ -4385,7 +4015,7 @@ impl ProjectView {
                                 div()
                                     .w(px(8.))
                                     .text_xs()
-                                    .text_color(style::accent())
+                                    .text_color(style::text())
                                     .child(if b.current { "●" } else { "" }),
                             )
                             .child(
@@ -4395,12 +4025,12 @@ impl ProjectView {
                                     .child(
                                         h_flex()
                                             .gap_1()
-                                            .text_sm()
+                                            .text_size(px(12.))
                                             .child(div().truncate().child(b.name.clone()))
                                             .when(b.ahead > 0, |d| d.child(div().text_xs().text_color(style::good()).child(format!("↑{}", b.ahead))))
                                             .when(b.behind > 0, |d| d.child(div().text_xs().text_color(style::bad()).child(format!("↓{}", b.behind)))),
                                     )
-                                    .child(div().text_xs().text_color(style::faint()).truncate().child(format!(
+                                    .child(div().text_size(px(11.)).text_color(style::faint()).truncate().child(format!(
                                         "{} · {}",
                                         ago_unix(b.updated),
                                         b.subject
@@ -4462,10 +4092,6 @@ impl ProjectView {
                     })),
             )
             .into_any_element()
-    }
-
-    fn prs_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.prs_panel_view(cx)
     }
 
     fn graph_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4538,7 +4164,7 @@ impl ProjectView {
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(icons::ui("git-merge", px(16.), style::accent()))
+                                    .child(icons::ui("git-merge", px(16.), style::text()))
                                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Merge or Discard")),
                             )
                             .child(
@@ -4562,7 +4188,7 @@ impl ProjectView {
                             .text_color(style::muted())
                             .child(div().text_color(style::text()).font_weight(FontWeight::MEDIUM).child(modal.branch.clone()))
                             .child("→")
-                            .child(div().text_color(style::accent()).child(modal.base.clone())),
+                            .child(div().text_color(style::text()).child(modal.base.clone())),
                     )
                     .child(
                         div().p_3().rounded_lg().bg(style::bg()).border_1().border_color(style::border()).child(match &modal.preview {
@@ -4740,7 +4366,7 @@ impl ProjectView {
                                             .cursor_pointer()
                                             .border_1()
                                             .border_color(if selected_color.is_none() {
-                                                style::accent()
+                                                style::text()
                                             } else {
                                                 style::border()
                                             })
@@ -4843,13 +4469,15 @@ impl Render for ProjectView {
             .on_action(cx.listener(|this, _: &SearchProject, window, cx| this.open_search(window, cx)))
             .on_action(cx.listener(|this, _: &OpenBrowser, window, cx| this.open_browser(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleRightColumn, _, cx| this.toggle_right_column(cx)))
             .size_full()
             .relative()
             .bg(style::bg())
             .child(
                 div().flex_1().min_h_0().child({
                     let saved = state::get(cx);
-                    let (left, right) = (saved.left_width.unwrap_or(248.).max(220.), saved.right_width.unwrap_or(300.));
+                    let (left, right) = (saved.left_width.unwrap_or(248.).max(220.), saved.right_width.unwrap_or(256.));
+                    let no_right_column = !self.right_column_shown(cx);
                     if self.left_collapsed {
                         h_flex()
                             .size_full()
@@ -4857,10 +4485,15 @@ impl Render for ProjectView {
                             .child(self.sidebar_rail(cx))
                             .child(
                                 div().flex_1().min_w_0().h_full().child(
-                                    h_resizable("project-layout-folded")
-                                        .with_state(&self.layout_collapsed)
-                                        .child(resizable_panel().child(self.center(cx)))
-                                        .child(resizable_panel().size(px(right)).size_range(px(220.)..px(560.)).child(self.right_panel(cx))),
+                                    match no_right_column {
+                                        true => self.center(cx).into_any_element(),
+                                        false => h_resizable("project-layout-folded")
+                                            .with_state(&self.layout_collapsed)
+                                            .with_handle_appearance(right_panel::quiet_handle())
+                                            .child(resizable_panel().child(self.center(cx)))
+                                            .child(resizable_panel().size(px(right)).size_range(px(180.)..px(560.)).child(self.right_panel(cx)))
+                                            .into_any_element(),
+                                    },
                                 ),
                             )
                             // Barra completa flotando encima mientras el cursor está en ella.
@@ -4877,7 +4510,12 @@ impl Render for ProjectView {
                                         .shadow_lg()
                                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                             // Con un menú suyo abierto no se pliega (el menú sale fuera de la barra).
-                                            if !*hovered && !this.new_session_menu && this.new_session_line.is_none() && !this.session_filter_menu {
+                                            if !*hovered
+                                                && !this.new_session_menu
+                                                && this.new_session_line.is_none()
+                                                && !this.session_filter_menu
+                                                && this.row_menu.is_none()
+                                            {
                                                 this.left_peek = false;
                                                 this.rail_hovered = false;
                                                 cx.notify();
@@ -4887,36 +4525,24 @@ impl Render for ProjectView {
                                 )
                             })
                             .into_any_element()
+                    } else if no_right_column {
+                        h_resizable("project-layout-wide")
+                            .with_state(&self.layout_wide)
+                            .with_handle_appearance(right_panel::quiet_handle())
+                            .child(resizable_panel().size(px(left)).size_range(px(220.)..px(420.)).child(self.left_sidebar(cx)))
+                            .child(resizable_panel().child(self.center(cx)))
+                            .into_any_element()
                     } else {
                         h_resizable("project-layout")
                             .with_state(&self.layout)
+                            .with_handle_appearance(right_panel::quiet_handle())
                             .child(resizable_panel().size(px(left)).size_range(px(220.)..px(420.)).child(self.left_sidebar(cx)))
                             .child(resizable_panel().child(self.center(cx)))
-                            .child(resizable_panel().size(px(right)).size_range(px(220.)..px(560.)).child(self.right_panel(cx)))
+                            .child(resizable_panel().size(px(right)).size_range(px(180.)..px(560.)).child(self.right_panel(cx)))
                             .into_any_element()
                     }
                 }),
             )
-            .child(self.status_bar(cx))
-            .when(self.activity_open, |d| {
-                d.child(
-                    div()
-                        .id("activity-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.activity_open = false;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .absolute()
-                                .bottom(px(34.))
-                                .left(px(12.))
-                                .child(self.activity_popover(cx)),
-                        ),
-                )
-            })
             .when_some(self.quick_open.clone(), |d, qo| {
                 d.child(
                     div()
@@ -4946,6 +4572,7 @@ impl Render for ProjectView {
                     || self.merge_modal.is_some()
                     || self.new_session_menu
                     || self.session_filter_menu
+                    || self.row_menu.is_some()
                     || self.pr_filter_menu.is_some()
                     || self.pr_session_menu.is_some(),
                 |d| {
@@ -5063,9 +4690,9 @@ pub(super) enum SessionBadge {
 impl SessionBadge {
     fn dot_color(self) -> Hsla {
         match self {
-            SessionBadge::NeedsYou => style::bad().into(),
+            SessionBadge::NeedsYou => style::accent().into(),
             SessionBadge::Done => style::good().into(),
-            SessionBadge::Working => style::accent().into(),
+            SessionBadge::Working => style::muted().into(),
             SessionBadge::Idle => style::faint().into(),
         }
     }
@@ -5105,46 +4732,37 @@ fn tab_in(tab: &Tab, content: Div) -> gpui_kit::AnimationElement<Div> {
     crate::motion::fade_in(content, SharedString::from(format!("tab-in-{:?}", tab.id)), crate::motion::FAST)
 }
 
-/// Indicador de estado de una sesión: rojo con pulso si te espera, verde si
-/// quedó lista sin ver, spinner pequeño si trabaja, gris en el resto.
-fn status_dot(tab_id: usize, state: SessionBadge, hover_group: SharedString) -> AnyElement {
-    match state {
-        SessionBadge::Working => div()
-            .flex_none()
-            .group_hover(hover_group, |s| s.invisible())
-            .child(crate::motion::spinner(SharedString::from(format!("session-spin-{tab_id}")), style::accent(), px(11.)))
-            .into_any_element(),
+/// Cómo va una sesión: mano con pulso si te espera, spinner si trabaja, palomita
+/// verde si terminó y no la has visto, nada en el resto.
+fn status_mark(tab_id: usize, state: SessionBadge, failed: bool) -> Option<AnyElement> {
+    if failed {
+        return Some(icons::ui("triangle-alert", px(13.), style::bad()).into_any_element());
+    }
+    Some(match state {
+        SessionBadge::Working => {
+            crate::motion::spinner(SharedString::from(format!("session-spin-{tab_id}")), style::text(), px(12.)).into_any_element()
+        }
         SessionBadge::NeedsYou => {
             let anim = Animation::new(Duration::from_millis(1800))
                 .repeat_synced()
                 .with_max_fps(crate::motion::LOOP_FPS);
             div()
-                .size(px(7.))
-                .flex_none()
-                .rounded_full()
-                .bg(style::bad())
-                .group_hover(hover_group, |s| s.invisible())
-                .with_animation(SharedString::from(format!("dot-pulse-{tab_id}")), anim, |d, t| {
+                .child(icons::ui("hand", px(13.), style::accent()))
+                .with_animation(SharedString::from(format!("mark-pulse-{tab_id}")), anim, |d, t| {
                     // Pulso lento entre 0.35 y 1.0 de opacidad.
                     let o = 0.35 + 0.65 * (0.5 + 0.5 * (t * 2. * std::f32::consts::PI).cos());
                     d.opacity(o)
                 })
                 .into_any_element()
         }
-        SessionBadge::Done | SessionBadge::Idle => {
-            let color = state.dot_color();
-            let tag = if state == SessionBadge::Done { "done" } else { "idle" };
-            let id = SharedString::from(format!("dot-{tab_id}-{tag}"));
-            div()
-                .size(px(7.))
-                .flex_none()
-                .rounded_full()
-                .bg(color)
-                .group_hover(hover_group, |s| s.invisible())
-                .with_animation(id, crate::motion::once(crate::motion::NORMAL), |d, t| d.opacity(t))
-                .into_any_element()
-        }
-    }
+        SessionBadge::Done => crate::motion::fade_in(
+            div().child(icons::ui("check", px(13.), style::good())),
+            SharedString::from(format!("mark-done-{tab_id}")),
+            crate::motion::NORMAL,
+        )
+        .into_any_element(),
+        SessionBadge::Idle => return None,
+    })
 }
 
 fn chat_status(c: &ChatView, unseen_done: bool) -> (&'static str, SessionBadge) {
@@ -5188,8 +4806,14 @@ enum AgentMenuTarget {
 
 /// Agent logo, or Lucide terminal icon for plain shell.
 pub(crate) fn harness_badge(h: Harness) -> AnyElement {
+    small_badge(h, px(18.))
+}
+
+/// El mismo logo a otro tamaño (en la lista de sesiones va pequeño).
+pub(crate) fn small_badge(h: Harness, size: Pixels) -> AnyElement {
     match h.agent() {
-        Some(agent) => icons::logo(icons::agent(agent), px(18.)).into_any_element(),
+        Some(agent) => icons::logo(icons::agent(agent), size).into_any_element(),
+        None if size < px(16.) => icons::ui("terminal", size, style::muted()).into_any_element(),
         None => div()
             .size(px(18.))
             .flex_none()
@@ -5205,23 +4829,6 @@ pub(crate) fn harness_badge(h: Harness) -> AnyElement {
 
 fn panel_message(text: impl Into<SharedString>) -> impl IntoElement {
     div().p_3().text_xs().text_color(style::muted()).child(text.into())
-}
-
-fn panel_button(label: &'static str) -> Stateful<Div> {
-    div()
-        .id(label)
-        .mb_1()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .text_xs()
-        .text_center()
-        .cursor_pointer()
-        .border_1()
-        .border_color(style::border())
-        .text_color(style::muted())
-        .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-        .child(label)
 }
 
 fn split_path(path: &str) -> (String, String) {
