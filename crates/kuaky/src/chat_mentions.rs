@@ -91,6 +91,11 @@ impl ChatView {
         }
     }
 
+    /// Deja lista una mención que puso kuaky (el chat lateral de una cita).
+    pub fn know_mention(&mut self, m: Mentionable) {
+        self.mentioned.insert(m.token.clone(), m);
+    }
+
     /// Todo lo que se manda con un mensaje: texto, imágenes y lo mencionado.
     pub(super) fn prompt_blocks(&self, text: &str, images: &[Attachment], cx: &App) -> Vec<PromptBlock> {
         let mut blocks = Vec::new();

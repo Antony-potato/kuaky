@@ -2,7 +2,7 @@
 //! rama trabaja cada una, y avisar a quien las abrió cuando terminan.
 
 use super::*;
-use crate::chat_view::{MentionTarget, Mentionable, chat_token};
+use crate::chat_view::{MentionTarget, Mentionable, as_quote, chat_token};
 
 /// Respuesta de una sesión que se le pasa a quien la abrió.
 const REPORT_CHARS: usize = 6_000;
@@ -90,6 +90,30 @@ impl ProjectView {
             self.sync_session_prs(cx);
             self.persist(cx);
             cx.notify();
+        }
+    }
+
+    /// Un chat nuevo para preguntar por una parte de la respuesta de `from`, sin interrumpirlo.
+    pub(super) fn open_side_chat(&mut self, from: &Entity<ChatView>, quote: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_chats(cx);
+        let (uid, harness, cwd, list) = {
+            let v = from.read(cx);
+            (v.uid.clone(), v.launch.harness, v.launch.cwd.clone(), v.mentionables.clone())
+        };
+        let source = list.iter().find(|m| matches!(&m.target, MentionTarget::Chat { uid: u, .. } if *u == uid)).cloned();
+        let mention = source.as_ref().map(|m| format!("About @{}:\n\n", m.token)).unwrap_or_default();
+        let opts = ChatOpts {
+            line: self.lines.line_of(&uid).map(|l| l.id.clone()),
+            cwd: Some(cwd),
+            draft: Some(format!("{mention}{}\n\n", as_quote(quote))),
+            role: Some("side".into()),
+            ..Default::default()
+        };
+        if !self.open_chat_with(harness, opts, window, cx) {
+            return;
+        }
+        if let (Some(TabKind::Chat { view, .. }), Some(m)) = (self.tabs.last().map(|t| &t.kind), source) {
+            view.update(cx, |v, _| v.know_mention(m));
         }
     }
 

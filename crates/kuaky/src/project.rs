@@ -1268,6 +1268,7 @@ impl ProjectView {
                 cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor().timer(Duration::from_secs(3)).await;
                     let _ = this.update_in(cx, |this, window, cx| match what.as_str() {
+                        "find" => view.update(cx, |v, cx| v.demo_find("queue".into(), window, cx)),
                         "mention" | "mention-send" => {
                             let at = this.tabs.len();
                             this.open_chat_with(Harness::Codex, ChatOpts { background: true, title: Some("Fix login".into()), ..Default::default() }, window, cx);
@@ -1276,6 +1277,8 @@ impl ProjectView {
                             }
                         }
                         "select" | "select-quote" | "keys" => {}
+                        "quote" => view.update(cx, |v, cx| v.demo_quote(cx)),
+                        "side" => this.open_side_chat(&view, "The queue drains oldest first.", window, cx),
                         "queue" | "steer" => view.update(cx, |v, cx| {
                             v.submit_text("[slow] Now add tests for the reconnect path".into(), cx);
                             for t in ["Use the fake clock instead of sleeping", "Update the README when you finish", "Open a pull request"] {
@@ -1297,9 +1300,10 @@ impl ProjectView {
                     if let Some(send) = what.strip_prefix("mention") {
                         // La lista de menciones se refresca cada 3 s.
                         cx.background_executor().timer(Duration::from_secs(3)).await;
-                        if send == "-send" {
-                            let _ = view.update_in(cx, |v, _, cx| v.submit_text("[quick] Continue the work of @chat:fix-login".into(), cx));
-                        }
+                        let _ = view.update_in(cx, |v, window, cx| match send {
+                            "" => v.demo_type("Continue the work of @", window, cx),
+                            _ => v.submit_text("[quick] Continue the work of @chat:fix-login".into(), cx),
+                        });
                     }
                     if what.starts_with("select") || what == "keys" {
                         // Eventos de verdad: arrastrar con el mouse sobre la respuesta, y ⌘F.
@@ -2125,6 +2129,7 @@ impl ProjectView {
                     let launch = Launch { cwd: view.read(cx).workdir.clone(), command: None, prefill: None, env: Vec::new() };
                     this.add_terminal(Harness::Shell, launch, None, None, None, None, window, cx);
                 }
+                ChatEvent::SideChat(quote) => this.open_side_chat(view, quote, window, cx),
                 ChatEvent::MergePr(n) => {
                     let conflicts = this.open_prs().iter().find(|p| p.number == *n).is_some_and(|p| p.has_conflicts());
                     if conflicts {

@@ -42,13 +42,16 @@ pub use chat_usage::PlanUsage;
 mod chat_box;
 #[path = "chat_place.rs"]
 mod chat_place;
+#[path = "chat_find.rs"]
+mod chat_find;
+pub use chat_find::as_quote;
 #[path = "chat_queue.rs"]
 mod chat_queue;
 #[path = "chat_mentions.rs"]
 mod chat_mentions;
 pub use chat_mentions::{MentionTarget, Mentionable, chat_token};
 
-actions!(chat, [PrevPrompt, NextPrompt, TogglePromptList, StopTurn, SteerNow]);
+actions!(chat, [PrevPrompt, NextPrompt, TogglePromptList, StopTurn, FindInChat, SteerNow]);
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
@@ -57,6 +60,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-j", TogglePromptList, Some("ChatView")),
         KeyBinding::new("ctrl-shift-j", TogglePromptList, Some("ChatView")),
         // También con el teclado en la caja, que tiene su propio ⌘F.
+        KeyBinding::new("cmd-f", FindInChat, Some("ChatView")),
+        KeyBinding::new("cmd-f", FindInChat, Some("ChatView > Input")),
+        KeyBinding::new("ctrl-f", FindInChat, Some("ChatView")),
+        KeyBinding::new("ctrl-f", FindInChat, Some("ChatView > Input")),
         KeyBinding::new("cmd-enter", SteerNow, Some("ChatView > Input")),
         KeyBinding::new("ctrl-enter", SteerNow, Some("ChatView > Input")),
     ]);
@@ -124,6 +131,8 @@ pub enum ChatEvent {
     OpenChanges,
     /// Una terminal en la carpeta donde trabaja esta sesión.
     OpenTerminal,
+    /// Preguntar en otro chat por esta parte de una respuesta.
+    SideChat(String),
 }
 
 /// Conexión con otra sesión (revisor ↔ autor), mostrada arriba del chat.
@@ -304,6 +313,8 @@ pub struct ChatView {
     pub mentionables: Arc<Vec<Mentionable>>,
     /// Los que ya se eligieron en este chat, por lo que quedó escrito.
     mentioned: HashMap<String, Mentionable>,
+    find: Option<chat_find::Find>,
+    quote: Option<chat_find::Quote>,
     /// Por qué la cola está parada.
     hold: Option<chat_queue::Hold>,
     /// Lo último que se guardó de la cola, para escribir solo si cambia.
@@ -440,6 +451,8 @@ impl ChatView {
             project: cwd,
             mentionables: Arc::default(),
             mentioned: HashMap::new(),
+            find: None,
+            quote: None,
             hold: None,
             queue_mark: None,
             limit_rejected: None,
@@ -1091,6 +1104,9 @@ impl ChatView {
                 }
                 self.count_changed();
                 self.check_limit(None, cx);
+                if self.find.is_some() {
+                    self.refresh_find(false, cx);
+                }
                 cx.emit(ChatEvent::TurnDone);
                 cx.emit(ChatEvent::Status);
                 self.save_thread(cx);
@@ -1166,6 +1182,7 @@ impl ChatView {
         let images = std::mem::take(&mut self.attachments);
         // Escribir algo es la señal para seguir con lo que esperaba.
         self.hold = None;
+        self.quote = None;
         if let Some(at) = self.editing.take() {
             self.fork_at(at, text, cx);
             return;
@@ -1734,7 +1751,12 @@ impl ChatView {
             return;
         }
         if key == "escape" && plain {
-            if self.prompt_list {
+            if self.find.is_some() {
+                self.close_find(window, cx);
+                cx.stop_propagation();
+            } else if self.quote.take().is_some() {
+                cx.stop_propagation();
+            } else if self.prompt_list {
                 self.prompt_list = false;
             } else if self.editing.take().is_some() {
                 self.input.update(cx, |s, cx| s.set_value("", window, cx));
@@ -1744,7 +1766,7 @@ impl ChatView {
             cx.notify();
         }
         // ↑ con la caja vacía recupera tu último mensaje.
-        if key == "up" && plain && self.input.read(cx).value().is_empty() {
+        if key == "up" && plain && self.find.is_none() && self.input.read(cx).value().is_empty() {
             let last = self.queue.pop().map(|q| q.text).or_else(|| self.turns.iter().rev().find_map(|t| t.user.as_ref()).map(|u| u.text.clone()));
             if let Some(text) = last {
                 self.input.update(cx, |s, cx| s.set_value(text, window, cx));
@@ -1761,7 +1783,7 @@ impl ChatView {
     fn render_turn(&self, ti: usize, turn: &Turn, live: bool, last: bool, cx: &mut Context<Self>) -> AnyElement {
         let mut col = v_flex().w_full().max_w(px(Self::COLUMN)).mx_auto().gap_3().pb_6();
         if let Some(user) = &turn.user {
-            col = col.child(self.user_bubble(user, live, cx));
+            col = col.child(self.user_bubble(ti, user, live, cx));
         }
         // Herramientas seguidas (y permisos ya contestados) van en un grupo plegable.
         let mut group: Vec<usize> = Vec::new();
@@ -1966,7 +1988,7 @@ impl ChatView {
     }
 
     /// Tu mensaje: burbuja a la derecha; hora y acciones debajo al pasar el mouse.
-    fn user_bubble(&self, user: &UserMsg, live: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn user_bubble(&self, ti: usize, user: &UserMsg, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let n = user.n;
         let time = jiff::Zoned::new(user.at, jiff::tz::TimeZone::system()).strftime("%H:%M").to_string();
         let versions = self.versions_of(n);
@@ -2004,7 +2026,8 @@ impl ChatView {
                         })))
                     })
                     .when(!user.text.is_empty(), |d| {
-                        d.child(div().text_sm().whitespace_normal().child(user.text.clone()))
+                        let found = self.found_prompt(ti, &user.text);
+                        d.child(div().text_sm().whitespace_normal().child(found.unwrap_or_else(|| div().child(user.text.clone()).into_any_element())))
                     }),
             )
             .child(
@@ -2071,7 +2094,10 @@ impl ChatView {
     fn render_item(&self, ti: usize, ii: usize, item: &Item, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let key = ti * 10_000 + ii;
         match item {
-            Item::Agent(text) => div().text_sm().line_height(relative(1.6)).child(TextView::markdown(("agent-msg", key), text.clone())).into_any_element(),
+            Item::Agent(text) => match self.found_answer(ti, ii, text) {
+                Some(found) => found,
+                None => div().text_sm().line_height(relative(1.6)).child(TextView::markdown(("agent-msg", key), text.clone())).into_any_element(),
+            },
             Item::Steer(text) => h_flex()
                 .w_full()
                 .justify_end()
@@ -2996,12 +3022,19 @@ impl Render for ChatView {
                 let away = !turns.is_empty() && !self.stick_bottom && !self.at_bottom();
                 let sticky_prompt = sticky.map(|(i, user)| self.sticky_prompt(i, &user, cx));
                 let running = self.status == ChatStatus::Running;
+                let quote = self.quote_bar(cx);
                 div()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    // Soltar el mouse con texto seleccionado ofrece citarlo; un clic normal quita la oferta.
+                    .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                        if ev.button == MouseButton::Left {
+                            this.selection_ended(ev.position, window, cx);
+                        }
+                    }))
                     .child(conversation)
                     .child(self.prompt_rail(&refs, cx))
                     // Prompt fijo flotando arriba: no cambia el alto del chat (si no, brinca).
@@ -3036,6 +3069,7 @@ impl Render for ChatView {
                             ),
                         )
                     })
+                    .children(quote)
                     .into_any_element()
             }
         };
@@ -3197,6 +3231,7 @@ impl Render for ChatView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &PrevPrompt, _, cx| this.jump(-1, cx)))
             .on_action(cx.listener(|this, _: &NextPrompt, _, cx| this.jump(1, cx)))
+            .on_action(cx.listener(|this, _: &FindInChat, window, cx| this.open_find(window, cx)))
             .on_action(cx.listener(|this, _: &SteerNow, window, cx| {
                 // Sin turno en curso (o si el agente no lo acepta) es un envío normal.
                 if !this.steer_typed(window, cx) {
@@ -3211,6 +3246,7 @@ impl Render for ChatView {
             .bg(style::bg())
             .child(self.header(cx))
             .child(self.place_line(cx))
+            .children(self.find_bar(cx))
             .when_some(self.relay.clone(), |d, relay| {
                 d.child(
                     h_flex()
