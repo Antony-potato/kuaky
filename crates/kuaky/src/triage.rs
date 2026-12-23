@@ -74,6 +74,12 @@ pub(super) enum UndoStep {
     /// Deja la sesión como estaba: pospuesta hasta / terminada desde.
     Shelf { uid: String, snoozed: Option<i64>, settled: Option<i64> },
     Reopen(Box<SavedSession>),
+    Close { uid: String },
+    Pin { line: String, pinned: bool },
+    /// Nombre anterior de un objetivo.
+    Goal { line: String, name: String, named: bool },
+    /// Devuelve la sesión a su objetivo, aunque se haya quitado al quedar vacío.
+    Move { uid: String, line: Box<crate::lines::Line> },
 }
 
 const UNDO_FOR: Duration = Duration::from_secs(10);
@@ -215,7 +221,7 @@ impl ProjectView {
     pub(super) fn run_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(undo) = self.undo.take() else { return };
         // Varias a la vez vuelven sin mostrarse: si no, arrancarían todas y quedarías en la última.
-        let behind = undo.back.iter().filter(|s| matches!(s, UndoStep::Reopen(_))).count() > 1;
+        let behind = self.organizer.shown || undo.back.iter().filter(|s| matches!(s, UndoStep::Reopen(_))).count() > 1;
         for step in undo.back {
             match step {
                 UndoStep::Shelf { uid, snoozed, settled } => {
@@ -236,6 +242,28 @@ impl ProjectView {
                     self.previous.retain(|p| p.uid != saved.uid);
                     self.previous.insert(0, *saved);
                     self.resume_with(0, behind, behind, window, cx);
+                }
+                UndoStep::Close { uid } => {
+                    if let Some(i) = self.tabs.iter().position(|t| self.tab_uid(t, cx).as_deref() == Some(uid.as_str())) {
+                        self.close_tab(i, window, cx);
+                    }
+                }
+                UndoStep::Pin { line, pinned } => self.set_pinned(line, pinned),
+                UndoStep::Goal { line, name, named } => {
+                    if let Some(l) = self.lines.get_mut(&line) {
+                        l.name = name;
+                        l.named = named;
+                    }
+                    self.lines.save();
+                }
+                UndoStep::Move { uid, line } => {
+                    let id = line.id.clone();
+                    if self.lines.get(&id).is_none() {
+                        let mut line = *line;
+                        line.sessions.clear();
+                        self.lines.lines.push(line);
+                    }
+                    self.move_session_to(&uid, &id, cx);
                 }
             }
         }
@@ -326,6 +354,7 @@ impl ProjectView {
         }));
         out.push(Entry::action("terminal", "New terminal", key("⌘T", "Ctrl+Shift+T"), Run::NewTerminal));
         out.push(Entry::action("search", "Search in project", key("⌘⇧F", "Ctrl+Shift+F"), Run::SearchProject));
+        out.push(Entry::action("list-tree", "Open the organizer", "", Run::Organizer));
         out.push(Entry::action("route", "Open the map", "", Run::Map));
         out.push(Entry::action("globe", "Browser", key("⌘⇧B", "Ctrl+Shift+B"), Run::Browser));
         out.push(Entry::action("panel-left", "Toggle sidebar", key("⌘B", "Ctrl+B"), Run::ToggleSidebar));
@@ -374,6 +403,7 @@ impl ProjectView {
             Run::NewTerminal => self.open_terminal(Harness::Shell, window, cx),
             Run::Browser => self.open_browser(window, cx),
             Run::Map => self.open_board(None, window, cx),
+            Run::Organizer => self.open_organizer(window, cx),
             Run::ToggleSidebar => self.toggle_sidebar(cx),
             _ => {}
         }

@@ -110,17 +110,6 @@ fn news(number: u64, now: &PrWatch, watched: &mut WatchedPr) -> News {
 impl ProjectView {
     // ── Lo que cada chat sabe del proyecto ─────────────────────────────
 
-    /// Los chats de las sesiones.
-    pub(super) fn all_chats(&self) -> Vec<Entity<ChatView>> {
-        self.tabs
-            .iter()
-            .filter_map(|t| match &t.kind {
-                TabKind::Chat { view, .. } => Some(view.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Chats de Claude guardados antes de que kuaky anotara a qué worktree se fue el
     /// agente: se lee una vez de su propio archivo, sin abrir la conversación.
     pub(super) fn find_workplaces(&self, cx: &mut Context<Self>) {

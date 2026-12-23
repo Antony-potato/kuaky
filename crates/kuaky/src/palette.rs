@@ -58,6 +58,7 @@ pub enum Run {
     NewTerminal,
     Browser,
     Map,
+    Organizer,
     ToggleSidebar,
     ToggleRight,
     OpenFolder,

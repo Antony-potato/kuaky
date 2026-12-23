@@ -315,6 +315,13 @@ impl ProjectView {
         view.read(cx).read_thread(number("turn"), number("offset").unwrap_or(0))
     }
 
+    /// El hilo del organizador (no está en `tabs`).
+    pub(crate) fn organizer_thread(&self, args: &Value, cx: &App) -> Result<String, String> {
+        let number = |key: &str| args.get(key).and_then(Value::as_u64).map(|n| n as usize);
+        let view = self.organizer.view.as_ref().ok_or("This conversation is not open in kuaky.")?;
+        view.read(cx).read_thread(number("turn"), number("offset").unwrap_or(0))
+    }
+
     fn tool_send(&mut self, caller: &str, args: &Value, cx: &mut Context<Self>) -> Result<String, String> {
         let target = arg(args, "session").ok_or("Missing `session`.")?;
         let message = arg(args, "message").ok_or("Missing `message`.")?;

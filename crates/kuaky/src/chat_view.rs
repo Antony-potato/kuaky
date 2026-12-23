@@ -38,6 +38,7 @@ mod chat_details;
 #[path = "chat_usage.rs"]
 mod chat_usage;
 pub use chat_usage::PlanUsage;
+pub use chat_thread::saved_exchange;
 #[path = "chat_box.rs"]
 mod chat_box;
 #[path = "chat_place.rs"]
@@ -91,6 +92,8 @@ pub struct ChatLaunch {
     pub lazy: bool,
     /// Modelo con el que empieza (comparar modelos); `None`: el último que se usó.
     pub model: Option<String>,
+    /// Es el organizador: ve y acomoda las sesiones, no trabaja en el código.
+    pub organizer: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -390,6 +393,8 @@ pub struct ChatView {
     thread: Option<Participants>,
     /// Hay un hilo guardado que aún no se ha leído.
     thread_on_disk: bool,
+    /// Sesión del agente que ya sabe que es el organizador.
+    briefed: Option<String>,
     /// Cambio de agente en curso.
     switching: Option<Switching>,
     /// Agente elegido mientras el actual trabajaba: entra al terminar el turno.
@@ -412,12 +417,12 @@ impl Focusable for ChatView {
 
 impl ChatView {
     pub fn new(launch: ChatLaunch, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let label = launch.label;
+        let (label, organizer) = (launch.label, launch.organizer);
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 10)
                 .submit_on_enter(true)
-                .placeholder(Self::placeholder(label))
+                .placeholder(Self::placeholder(label, organizer))
         });
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { shift: false, .. } => {
@@ -442,6 +447,7 @@ impl ChatView {
             launch,
             status: if lazy { ChatStatus::Ready } else { ChatStatus::Connecting },
             thread_on_disk: chat_thread::exists(&uid),
+            briefed: None,
             uid,
             session: None,
             title: None,
@@ -528,7 +534,10 @@ impl ChatView {
         this
     }
 
-    fn placeholder(label: &str) -> String {
+    fn placeholder(label: &str, organizer: bool) -> String {
+        if organizer {
+            return "Ask about your sessions…".into();
+        }
         format!("Message {label}…  (@ files, chats, PRs · / commands)")
     }
 
@@ -794,6 +803,17 @@ impl ChatView {
                     this.thread_connected(&info.id, resumed);
                     for ev in state {
                         this.on_event(ev, cx);
+                    }
+                    if resumed {
+                        this.briefed = Some(info.id.clone());
+                    }
+                    if this.launch.organizer {
+                        // Al retomar, el agente repite también lo que se le antepuso.
+                        for user in this.turns.iter_mut().filter_map(|t| t.user.as_mut()) {
+                            if let Some(text) = user.text.strip_prefix(&brief_block()) {
+                                user.text = text.to_string();
+                            }
+                        }
                     }
                     this.count_changed();
                     if this.stick_bottom {
@@ -1447,6 +1467,8 @@ impl ChatView {
         let mut blocks = Vec::new();
         let context = self.missing_context(&text);
         let with_context = context.is_some();
+        let brief = self.launch.organizer && self.briefed.as_ref() != Some(&session) && !chat_thread::is_command(&text);
+        blocks.extend(brief.then(|| PromptBlock::Text(brief_block())));
         blocks.extend(context.map(PromptBlock::Text));
         blocks.extend(self.prompt_blocks(&text, &images, cx));
         let cwd = self.launch.cwd.clone();
@@ -1471,6 +1493,9 @@ impl ChatView {
             }
             cx.notify();
             return;
+        }
+        if brief {
+            self.briefed = Some(session);
         }
         self.context_sent(with_context, &text);
         self.save_thread(cx);
@@ -2588,7 +2613,8 @@ impl ChatView {
             ChatStatus::Error(_) => Some(("Error", style::bad().into())),
             ChatStatus::Exited => Some(("Closed", style::faint().into())),
         };
-        let title = self.title.clone().or_else(|| self.first_prompt().map(|p| crate::lines::short(p, 60))).unwrap_or_else(|| format!("New {} chat", self.launch.label));
+        let organizer = self.launch.organizer.then(|| "Organizer".to_string());
+        let title = organizer.or_else(|| self.title.clone()).or_else(|| self.first_prompt().map(|p| crate::lines::short(p, 60))).unwrap_or_else(|| format!("New {} chat", self.launch.label));
         let list_tip: SharedString = if cfg!(target_os = "macos") { "Your messages (⌘⇧J) · ⌥↑ ⌥↓ jump".into() } else { "Your messages (Ctrl+Shift+J) · Alt+↑ Alt+↓ jump".into() };
         h_flex()
             .px_6()
@@ -2597,7 +2623,7 @@ impl ChatView {
             .items_center()
             .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(title))
             .when_some(status, |d, (label, color)| d.child(div().flex_none().text_xs().text_color(color).child(label)))
-            .child(
+            .when(!self.launch.organizer, |d| d.child(
                 div()
                     .id("follow-agent")
                     .p_1()
@@ -2611,7 +2637,7 @@ impl ChatView {
                         let on = !this.follow;
                         this.set_follow(on, cx);
                     })),
-            )
+            ))
             .child(
                 div()
                     .id("prompt-list-button")
@@ -2625,6 +2651,41 @@ impl ChatView {
                         this.prompt_list = !this.prompt_list;
                         cx.notify();
                     })),
+            )
+    }
+
+    /// Lo que se ve antes de preguntarle algo al organizador.
+    fn organizer_start(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ask = |text: &'static str, icon: &'static str| {
+            h_flex()
+                .id(text)
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .items_center()
+                .rounded_lg()
+                .border_1()
+                .border_color(style::border())
+                .text_sm()
+                .text_color(style::text())
+                .cursor_pointer()
+                .hover(|d| d.bg(style::panel_hover()))
+                .child(crate::icons::ui(icon, px(14.), style::muted()))
+                .child(text)
+                .on_click(cx.listener(move |this, _, _, cx| this.submit_text(text.into(), cx)))
+        };
+        v_flex()
+            .gap_2()
+            .items_center()
+            .child(div().text_base().text_color(style::text()).child("Sees all your sessions and helps you organize them"))
+            .child(div().text_xs().child("It doesn't work on your code, and it asks before changing anything."))
+            .child(
+                v_flex()
+                    .pt_3()
+                    .gap_2()
+                    .child(ask("What are we working on?", "list-tree"))
+                    .child(ask("What is waiting for me?", "hand"))
+                    .child(ask("Help me tidy up my sessions", "archive")),
             )
     }
 
@@ -2987,12 +3048,13 @@ impl Render for ChatView {
                         .gap_1()
                         .items_center()
                         .text_color(style::faint())
-                        .child(div().text_base().text_color(style::muted()).child(if resuming {
+                        .when(self.launch.organizer && !resuming, |d| d.child(self.organizer_start(cx)))
+                        .when(!self.launch.organizer || resuming, |d| d.child(div().text_base().text_color(style::muted()).child(if resuming {
                             format!("Loading conversation from {}…", self.launch.label)
                         } else {
                             format!("Start a conversation with {}", self.launch.label)
-                        }))
-                        .when(!resuming, |d| {
+                        })))
+                        .when(!resuming && !self.launch.organizer, |d| {
                             d.child(div().text_xs().child("Mention files, chats and PRs with @, run agent commands with /, paste images with ⌘V."))
                         }),
                 )
@@ -3263,7 +3325,8 @@ impl Render for ChatView {
             .capture_key_down(cx.listener(Self::on_key))
             .bg(style::bg())
             .child(self.header(cx))
-            .child(self.place_line(cx))
+            // El organizador no trabaja en ninguna carpeta.
+            .when(!self.launch.organizer, |d| d.child(self.place_line(cx)))
             .children(self.find_bar(cx))
             .when_some(self.relay.clone(), |d, relay| {
                 d.child(
@@ -3402,6 +3465,11 @@ fn transcript(turns: &[Turn], max_chars: usize) -> String {
         out = format!("…{}", out.chars().skip(skip).collect::<String>());
     }
     out
+}
+
+/// Lo que va antes del primer mensaje al organizador (no se muestra).
+fn brief_block() -> String {
+    format!("[From kuaky, not written by the user]\n{}\n\n---\n\n", kuaky_mcp::ORGANIZER_BRIEF)
 }
 
 /// El mensaje que ve el usuario cuando se le antepuso contexto.

@@ -71,6 +71,9 @@ pub struct Settings {
     /// aparte de la principal. `None` = [`DEFAULT_SESSION_LIMIT`]; `Some(0)` = sin límite.
     #[serde(default)]
     pub session_limit: Option<u32>,
+    /// Agente que se eligió para el organizador (clave del agente).
+    #[serde(default)]
+    pub organizer_agent: String,
     /// No seguir solo cuando se renueva el límite del plan.
     #[serde(default)]
     pub no_auto_continue: bool,
@@ -214,6 +217,9 @@ pub struct ProjectState {
     /// Pestaña del navegador abierta, con su dirección ("" si ninguna).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<String>,
+    /// Conversación con el organizador.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organizer: Option<SavedSession>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]

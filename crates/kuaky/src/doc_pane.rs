@@ -57,9 +57,9 @@ impl ProjectView {
         self.shown_doc.filter(|_| !self.doc_hidden).and_then(|id| self.tabs.iter().position(|t| t.id == id))
     }
 
-    /// Hay una conversación a la izquierda del documento.
+    /// Hay una conversación (o el organizador) a la izquierda del documento.
     pub(super) fn has_chat_side(&self) -> bool {
-        self.shown_session.is_some()
+        self.organizer.shown || self.shown_session.is_some()
     }
 
     fn doc_beside_chat(&self) -> bool {
@@ -95,7 +95,7 @@ impl ProjectView {
         self.doc_hidden = true;
         self.docs_menu = false;
         self.column_beside_doc = false;
-        self.active = self.shown_session.and_then(|id| self.tabs.iter().position(|t| t.id == id));
+        self.active = self.shown_session.filter(|_| !self.organizer.shown).and_then(|id| self.tabs.iter().position(|t| t.id == id));
         self.focus_active(window, cx);
         cx.notify();
     }

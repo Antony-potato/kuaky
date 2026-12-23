@@ -96,6 +96,20 @@ fn load(path: &Path) -> anyhow::Result<Saved> {
     Ok(saved)
 }
 
+/// Lo último que se dijo en un hilo guardado, sin abrir su chat.
+pub fn saved_exchange(uid: &str) -> Option<(Option<String>, Option<String>)> {
+    last_exchange(&load(&thread_path(uid).filter(|p| p.is_file())?).ok()?.turns)
+}
+
+fn last_exchange(turns: &[Turn]) -> Option<(Option<String>, Option<String>)> {
+    let asked = turns.iter().rev().find_map(|t| t.user.as_ref()).map(|u| u.text.clone());
+    let answered = turns.iter().rev().find_map(|t| {
+        let said: Vec<&str> = t.items.iter().filter_map(|i| if let Item::Agent(s) = i { Some(s.as_ref()) } else { None }).collect();
+        (!said.is_empty()).then(|| said.join("\n\n"))
+    });
+    (!turns.is_empty()).then_some((asked, answered))
+}
+
 /// Última versión pendiente de cada archivo: aunque dos escrituras en segundo
 /// plano se crucen, siempre gana la más nueva.
 static PENDING: std::sync::Mutex<BTreeMap<PathBuf, Saved>> = std::sync::Mutex::new(BTreeMap::new());
@@ -322,6 +336,11 @@ fn read(turns: &[Turn], turn: Option<usize>, offset: usize) -> Result<String, St
 impl ChatView {
     fn key(&self) -> &'static str {
         self.launch.harness.key()
+    }
+
+    /// Último mensaje tuyo y última respuesta.
+    pub fn last_exchange(&self) -> Option<(Option<String>, Option<String>)> {
+        last_exchange(&self.turns)
     }
 
     /// kuaky guarda este hilo (hubo un cambio de agente): no depende de la sesión de un solo agente.
@@ -578,7 +597,7 @@ impl ChatView {
 
     /// El texto de la caja nombra al agente actual.
     pub fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = Self::placeholder(self.launch.label);
+        let text = Self::placeholder(self.launch.label, self.launch.organizer);
         self.input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
     }
 

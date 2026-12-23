@@ -51,6 +51,8 @@ pub use autopilot::WatchedPr;
 pub(crate) use triage::short_age;
 #[path = "compare.rs"]
 mod compare;
+#[path = "organizer.rs"]
+mod organizer;
 #[path = "session_tree.rs"]
 mod session_tree;
 #[path = "right_panel.rs"]
@@ -526,6 +528,7 @@ pub struct ProjectView {
     session_search_open: bool,
     session_search: Entity<InputState>,
     sessions_scroll: ScrollHandle,
+    organizer: organizer::Organizer,
     /// Filtro de fecha en la barra izquierda de sesiones; se guarda con el proyecto.
     session_filter: DateFilter,
     session_filter_menu: bool,
@@ -711,6 +714,7 @@ impl ProjectView {
             session_search_open: false,
             session_search,
             sessions_scroll: ScrollHandle::new(),
+            organizer: organizer::Organizer::restored(saved.organizer.clone()),
             session_filter: DateFilter::from_key(&saved.session_filter),
             session_filter_menu: false,
             session_filter_pick_day: false,
@@ -812,7 +816,10 @@ impl ProjectView {
             Some(TabKind::Chat { view, .. }) => {
                 view.update(cx, |v, cx| v.on_activated(window, cx));
             }
-            _ => window.focus(&self.focus, cx),
+            _ => match self.organizer.view.clone().filter(|_| self.organizer.shown) {
+                Some(view) => view.update(cx, |v, cx| v.on_activated(window, cx)),
+                None => window.focus(&self.focus, cx),
+            },
         }
     }
 
@@ -866,6 +873,7 @@ impl ProjectView {
             _ => None,
         });
         let key = self.root.to_string_lossy().into_owned();
+        let organizer = self.saved_organizer(cx);
         state::update(cx, |s| {
             s.projects.insert(
                 key,
@@ -884,6 +892,7 @@ impl ProjectView {
                     comparisons,
                     canvas,
                     browser,
+                    organizer,
                 },
             );
         });
@@ -1303,7 +1312,7 @@ impl ProjectView {
                         "compare" => this.demo_compare(false, window, cx),
                         "compare-start" => this.demo_compare(true, window, cx),
                         // Objetivos con subramas, para ver el árbol de sesiones.
-                        "tree" => this.demo_tree(&view, window, cx),
+                        "tree" | "organizer" | "tidy" | "undo" => this.demo_tree(&view, window, cx),
                         "report" => {
                             let uid = view.read(cx).uid.clone();
                             let args = serde_json::json!({ "agent": "codex", "title": "Write the tests", "task": "[quick] Write the reconnect tests" });
@@ -1314,6 +1323,23 @@ impl ProjectView {
                         _ => {}
                     });
                     cx.background_executor().timer(Duration::from_secs(2)).await;
+                    if matches!(what.as_str(), "organizer" | "tidy" | "undo") {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kuaky-mcp/tests/mock_delegator.py");
+                            this.chat_agents.insert(Harness::Claude, (PathBuf::from("python3"), vec![script.to_string_lossy().into_owned()]));
+                            this.open_organizer(window, cx);
+                            if let Some(v) = this.organizer.view.clone().filter(|_| what != "organizer") {
+                                v.update(cx, |v, cx| v.submit_text("tidy".into(), cx));
+                            }
+                        });
+                        if what == "undo" {
+                            cx.background_executor().timer(Duration::from_secs(5)).await;
+                            let _ = this.update_in(cx, |this, window, cx| this.run_undo(window, cx));
+                        }
+                    }
+                    if what == "organizer-back" {
+                        let _ = this.update_in(cx, |this, window, cx| this.open_organizer(window, cx));
+                    }
                     if let Some(send) = what.strip_prefix("mention") {
                         // La lista de menciones se refresca cada 3 s.
                         cx.background_executor().timer(Duration::from_secs(3)).await;
@@ -2043,6 +2069,7 @@ impl ProjectView {
             background: opts.background,
             lazy: opts.lazy,
             model: opts.model.clone(),
+            organizer: uid.starts_with(kuaky_mcp::ORGANIZER_PREFIX),
         };
         let view = cx.new(|cx| ChatView::new(launch, window, cx));
         let (usage, root) = (self.plan_usage(), self.root.clone());
@@ -2326,6 +2353,10 @@ impl ProjectView {
         }
         if !was_session {
             self.doc_closed(removed.id, index, window, cx);
+        } else if self.organizer.shown {
+            // El organizador sigue a la vista.
+            self.active = None;
+            self.focus_active(window, cx);
         } else if self.tabs.is_empty() {
             self.active = None;
             window.focus(&self.focus, cx);
@@ -3334,6 +3365,7 @@ impl ProjectView {
                         cx.notify();
                     })),
             )
+            .child(self.organizer_rail(cx))
             .child(div().w(px(20.)).h(px(1.)).my_1().bg(style::border()))
             .children(self.tabs.iter().enumerate().filter(|(_, t)| is_session(&t.kind)).map(|(i, tab)| {
                 let (harness, dot, title): (Harness, Hsla, String) = match &tab.kind {
@@ -3466,6 +3498,7 @@ impl ProjectView {
                                     })),
                             ),
                     )
+                    .child(self.organizer_row(cx))
                     .when(search_open, |d| {
                         d.child(
                             h_flex()
@@ -3695,6 +3728,7 @@ impl ProjectView {
         if let Some(tab) = self.active.and_then(|i| self.tabs.get(i)) {
             if is_session(&tab.kind) {
                 self.shown_session = Some(tab.id);
+                self.organizer.shown = false;
             } else {
                 // Hiding the side makes the session active, so a document being
                 // active again means you opened it: show the side (even the same tab).
@@ -3740,6 +3774,22 @@ impl ProjectView {
                 )
                 .child(tab_in(&self.tabs[i], div().size_full().child(Self::tab_view(&self.tabs[i].kind))))
         });
+        let organizer = self.organizer.view.clone().filter(|_| self.organizer.shown).map(|view| {
+            div()
+                .id("organizer-pane")
+                .size_full()
+                .min_w_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.active.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(view)
+        });
+        let session_pane = organizer.or(session_pane);
         let content = match (session_pane, doc_pane) {
             (Some(s), Some(d)) => h_resizable("center-split")
                 .with_state(&self.center_split)
@@ -4479,6 +4529,8 @@ impl Render for ProjectView {
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if let Some(i) = this.active {
                     this.close_tab(i, window, cx);
+                } else if this.organizer.shown {
+                    this.hide_organizer(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {

@@ -510,10 +510,58 @@ impl KuakyApp {
     }
 
     fn tool_call(&mut self, call: &kuaky_mcp::Call, window: &mut Window, cx: &mut Context<Self>) -> Option<kuaky_mcp::Reply> {
+        if call.session.starts_with(kuaky_mcp::ORGANIZER_PREFIX) {
+            return Some(match self.organizer_call(call, window, cx) {
+                Ok(text) => kuaky_mcp::Reply::ok(text),
+                Err(text) => kuaky_mcp::Reply::error(text),
+            });
+        }
         let Some(project) = self.projects.iter().find(|p| p.read(cx).has_chat(&call.session, cx)).cloned() else {
             return Some(kuaky_mcp::Reply::error("This session is no longer open in kuaky."));
         };
         project.update(cx, |p, cx| p.tool_call(call, window, cx))
+    }
+
+    /// El organizador ve las sesiones de todos los proyectos abiertos; el suyo va primero.
+    fn organizer_call(&mut self, call: &kuaky_mcp::Call, window: &mut Window, cx: &mut Context<Self>) -> Result<String, String> {
+        let mut projects = self.projects.clone();
+        projects.sort_by_key(|p| !p.read(cx).has_organizer(&call.session, cx));
+        let own = projects.first().filter(|p| p.read(cx).has_organizer(&call.session, cx)).ok_or("This conversation is no longer open in kuaky.")?;
+        let not_found = |uid: &str| format!("There is no session `{uid}`. See list_sessions.");
+        let session = |v: &serde_json::Value| v.get("session").and_then(|s| s.as_str()).unwrap_or_default().to_string();
+        match call.tool.as_str() {
+            "list_sessions" => {
+                let closed = call.args.get("closed").and_then(|c| c.as_bool()).unwrap_or(false);
+                Ok(projects.iter().map(|p| p.read(cx).describe_sessions(closed, cx)).collect::<Vec<_>>().join("\n\n"))
+            }
+            "read_session" => {
+                let uid = session(&call.args);
+                let project = projects.iter().find(|p| p.read(cx).knows_session(&uid, cx)).ok_or_else(|| not_found(&uid))?;
+                Ok(project.read(cx).describe_session(&uid, cx))
+            }
+            "read_thread" => own.read(cx).organizer_thread(&call.args, cx),
+            "organize_sessions" => {
+                let changes = call.args.get("changes").and_then(|c| c.as_array()).filter(|c| !c.is_empty()).ok_or("Missing `changes`.")?;
+                let mut results: Vec<Result<String, String>> = changes.iter().map(|c| Err(not_found(&session(c)))).collect();
+                for project in &projects {
+                    let mine: Vec<usize> = (0..changes.len())
+                        .filter(|i| results[*i].is_err() && project.read(cx).knows_session(&session(&changes[*i]), cx))
+                        .collect();
+                    if mine.is_empty() {
+                        continue;
+                    }
+                    let actions: Vec<serde_json::Value> = mine.iter().map(|i| changes[*i].clone()).collect();
+                    let done = project.update(cx, |p, cx| p.organize(&actions, window, cx));
+                    for (i, result) in mine.into_iter().zip(done) {
+                        results[i] = result;
+                    }
+                }
+                let none_done = results.iter().all(|r| r.is_err());
+                let text = results.into_iter().map(|r| r.unwrap_or_else(|e| format!("Not done: {e}"))).map(|t| format!("- {t}")).collect::<Vec<_>>().join("\n");
+                if none_done { Err(text) } else { Ok(text) }
+            }
+            other => Err(format!("Unknown tool: {other}")),
+        }
     }
 
     /// Mide la memoria cada 5 s; solo redibuja si cambió al menos 1 MB.

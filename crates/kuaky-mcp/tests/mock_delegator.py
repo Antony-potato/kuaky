@@ -4,6 +4,8 @@
 Con el mensaje "delegate" abre otra sesión con `open_session` por el servidor
 MCP que kuaky le pasó en `session/new`, y después la lista y la lee. A la
 tarea que recibe la sesión abierta contesta con un plan y una respuesta.
+
+Con "tidy" hace de organizador: lista, lee una, acomoda varias y vuelve a listar.
 """
 import json
 import subprocess
@@ -81,6 +83,25 @@ while True:
                 time.sleep(3)
                 say(s, f"**list_sessions** →\n{mcp.call('list_sessions', {})}\n\n")
                 say(s, f"**read_session** → {mcp.call('read_session', {'session': sid})}")
+        elif text.strip().endswith("tidy"):
+            mcp = Mcp([x for x in servers if x["name"] == "kuaky"][0])
+            listed = mcp.call("list_sessions", {})
+            ids = {line.split('"')[1]: line.split("`")[1] for line in listed.splitlines() if line.startswith("- `")}
+            find = lambda part: next((uid for title, uid in ids.items() if part in title), "missing")
+            brief = "yes" if "You are the organizer" in text else "no"
+            say(s, f"brief: {brief}\n\n{listed}\n\n**read** → {mcp.call('read_session', {'session': find('Fake clock')})}\n\n")
+            changes = [
+                {"session": find("Check the login"), "action": "close"},
+                {"session": find("Fake clock"), "action": "settle"},
+                {"session": find("Invoice PDF"), "action": "close"},
+                {"session": find("Design the payment"), "action": "snooze", "hours": 3},
+                {"session": find("Send invoices"), "action": "rename_goal", "name": "Invoices by email"},
+                {"session": find("Why is the build"), "action": "move", "goal": "Developer tools"},
+                {"session": find("Send invoices"), "action": "pin"},
+                {"session": "nope", "action": "settle"},
+            ]
+            say(s, f"**organize** →\n{mcp.call('organize_sessions', {'changes': changes})}\n\n")
+            say(s, f"**open_session** → {mcp.call('open_session', {'agent': 'codex', 'task': 'x'})}\n\n{mcp.call('list_sessions', {'closed': True})}")
         elif "opened this session from kuaky" in text:
             update(s, {"sessionUpdate": "plan", "entries": [
                 {"content": "Read the sidebar tree", "status": "completed", "priority": "high"},
