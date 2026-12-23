@@ -121,6 +121,7 @@ mod tests {
             "hourglass",
             "house",
             "laptop",
+            "layers",
             "list",
             "list-checks",
             "list-tree",

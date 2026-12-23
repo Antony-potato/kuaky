@@ -196,6 +196,9 @@ pub struct ProjectState {
     /// Líneas (id) con sus sub-líneas plegadas en la barra izquierda.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collapsed_lines: Vec<String>,
+    /// Líneas (id) y sesiones (uid) desplegadas a mano en la barra izquierda.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unfolded: Vec<String>,
     /// Líneas (id) fijadas arriba en la barra izquierda.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_lines: Vec<String>,

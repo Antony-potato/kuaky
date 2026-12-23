@@ -647,7 +647,7 @@ impl ProjectView {
         let open = !section.folds() || unfold || self.open_sections.contains(&section);
         let mut out = vec![self.section_header(section, rows.iter().map(|i| self.tabs[*i].id).collect(), open, cx)];
         if open {
-            out.extend(rows.into_iter().filter_map(|i| self.session_row(i, &self.tabs[i], now, &[], false, cx)));
+            out.extend(rows.into_iter().filter_map(|i| self.session_row(i, &self.tabs[i], now, &session_tree::Spot::default(), cx)));
         }
         out
     }

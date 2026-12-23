@@ -526,6 +526,9 @@ pub struct ProjectView {
     subagents_open: std::collections::HashSet<String>,
     /// Líneas (id) cuyas sub-líneas están plegadas en la barra izquierda; se guarda con el proyecto.
     collapsed_lines: std::collections::HashSet<String>,
+    /// Líneas (id) y sesiones (uid) desplegadas a mano: las que abrió un chat, y los
+    /// objetivos de días anteriores, empiezan plegados. Se guarda con el proyecto.
+    unfolded: std::collections::HashSet<String>,
     /// Líneas (id) fijadas arriba en la barra izquierda; se guarda con el proyecto.
     pinned_lines: std::collections::HashSet<String>,
     /// Muestra líneas archivadas en la barra izquierda en lugar de sesiones activas.
@@ -723,6 +726,7 @@ impl ProjectView {
             session_prs: HashMap::new(),
             subagents_open: saved.subagents_open.iter().cloned().collect(),
             collapsed_lines: saved.collapsed_lines.iter().cloned().collect(),
+            unfolded: saved.unfolded.iter().cloned().collect(),
             pinned_lines: saved.pinned_lines.iter().cloned().collect(),
             sessions_archived_view: false,
             session_search_open: false,
@@ -872,6 +876,9 @@ impl ProjectView {
         subagents_open.sort();
         let mut collapsed_lines: Vec<String> = self.collapsed_lines.iter().filter(|id| self.lines.get(id).is_some()).cloned().collect();
         collapsed_lines.sort();
+        let still_here = |id: &str| self.lines.get(id).is_some() || sessions.iter().any(|s| s.uid.as_deref() == Some(id));
+        let mut unfolded: Vec<String> = self.unfolded.iter().filter(|id| still_here(id)).cloned().collect();
+        unfolded.sort();
         let mut pinned_lines: Vec<String> = self.pinned_lines.iter().filter(|id| self.lines.get(id).is_some()).cloned().collect();
         pinned_lines.sort();
         let pinned_workflows = self.actions.read(cx).pinned().to_vec();
@@ -900,6 +907,7 @@ impl ProjectView {
                     sessions,
                     subagents_open,
                     collapsed_lines,
+                    unfolded,
                     pinned_lines,
                     pinned_workflows,
                     session_filter,
@@ -2393,6 +2401,7 @@ impl ProjectView {
         if let Some(id) = seen_id {
             self.mark_session_seen(id, cx);
             self.remember_section_visit(id, cx);
+            self.reveal_in_tree(id, cx);
         }
         if let Some(handle) = terminal_focus {
             window.focus(&handle, cx);
@@ -2924,6 +2933,23 @@ impl ProjectView {
             self.open_chat_with(Harness::Codex, opts, window, cx);
         }
         self.open_chat_with(Harness::Claude, ChatOpts { background: true, title: Some("Why is the build slow?".into()), ..Default::default() }, window, cx);
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kuaky-acp/tests/mock_agent.py");
+        self.chat_agents.insert(Harness::Antigravity, (PathBuf::from("python3"), vec![script.to_string_lossy().into_owned(), "agy".into()]));
+        self.open_chat_with(Harness::Antigravity, ChatOpts { background: true, title: Some("Weekly review of the open pull requests".into()), ..Default::default() }, window, cx);
+        // El plan y los dos sueltos son de ayer; el último, de hace días.
+        let hour = jiff::SignedDuration::from_hours(1);
+        let titles = [("Design the payment page", 26), ("Invoice PDF", 27), ("Send invoices by email", 28), ("Why is the build slow?", 25), ("Weekly review of the open pull requests", 80)];
+        let old: Vec<(String, i32)> = self.tabs.iter().filter_map(|t| {
+            let TabKind::Chat { view, .. } = &t.kind else { return None };
+            let v = view.read(cx);
+            let (_, ago) = titles.iter().find(|(t, _)| v.title.as_ref().is_some_and(|x| x.as_str() == *t))?;
+            Some((v.uid.clone(), *ago))
+        }).collect();
+        for s in self.lines.lines.iter_mut().flat_map(|l| l.sessions.iter_mut()) {
+            if let Some((_, ago)) = old.iter().find(|(uid, _)| *uid == s.uid) {
+                s.last_active -= hour * *ago;
+            }
+        }
     }
 
     // ── render ──────────────────────────────────────────────────────────
@@ -3097,10 +3123,9 @@ impl ProjectView {
             .into_any_element()
     }
 
-    /// Una sesión abierta en la barra: título y estado arriba, detalles abajo.
-    /// Una sesión en un renglón (dos si hay algo que contar). `last`: las ramas de las que
-    /// cuelga en el árbol; `more`: de ella cuelgan otras.
-    fn session_row(&self, i: usize, tab: &Tab, now: Instant, last: &[bool], more: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Una sesión en un renglón (dos si hay algo que contar): a la izquierda su agente,
+    /// a la derecha cómo va, su PR, hace cuánto y, si abrió otras, la flecha para verlas.
+    fn session_row(&self, i: usize, tab: &Tab, now: Instant, spot: &session_tree::Spot, cx: &mut Context<Self>) -> Option<AnyElement> {
         let info = self.session_info(tab, now, cx)?;
         let tab_id = tab.id;
         let badge = info.badge;
@@ -3119,7 +3144,10 @@ impl ProjectView {
         let menu = self.row_menu.filter(|(id, _)| *id == tab_id).map(|(_, m)| m);
         let group: SharedString = format!("session-row-{tab_id}").into();
         let doing = self.session_doing(tab, &info, selected, cx);
-        let when = self.session_when(tab, &info, cx);
+        // Debajo de "Yesterday" la hora de cada una sobra.
+        let when = Some(self.session_when(tab, &info, cx)).filter(|_| !spot.hides_date(self.session_last_active(tab, cx)));
+        // Con las que abrió plegadas, que se siga viendo si alguna pide atención.
+        let mark = if info.status == "error" { badge } else { spot.badge(badge) };
         let tip: SharedString = {
             let mut tip = format!("{title}\n{}", info.status);
             if let Some(branch) = self.branch_label(&info) {
@@ -3128,9 +3156,12 @@ impl ProjectView {
             if info.changed != (0, 0) {
                 tip.push_str(&format!(" · +{} −{}", info.changed.0, info.changed.1));
             }
+            if let Some((n, true)) = pr {
+                tip.push_str(&format!("\nPR #{n} has conflicts"));
+            }
             tip.into()
         };
-        let uid = info.uid.clone();
+        let (uid, onto) = (info.uid.clone(), info.uid.clone());
         let action = |id: &'static str, icon: &'static str, tip: &'static str| {
             div()
                 .id((id, tab_id))
@@ -3147,22 +3178,18 @@ impl ProjectView {
             .relative()
             .group(group.clone())
             .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
-            .gap_1p5()
-            .pl(px(8. + session_tree::INDENT * last.len() as f32))
+            .gap_2()
+            .pl(px(8. + session_tree::INDENT * spot.depth as f32))
             .pr_2()
-            .py(px(2.))
+            .py(px(4.))
             .items_start()
             .rounded_md()
             .cursor_pointer()
-            .children(session_tree::branches(last, true))
             .when(selected || menu.is_some(), |d| d.bg(style::panel_hover()))
             .hover(|d| d.bg(style::panel_hover()))
             .when(menu.is_none(), |d| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
-            // A la izquierda, cómo va (si hay algo que decir); a la derecha, el último agente que se usó.
-            .children(
-                status_mark(tab_id, badge, info.status == "error")
-                    .map(|mark| div().w(px(13.)).h(px(20.)).flex_none().flex().items_center().justify_center().child(mark)),
-            )
+            // El último agente que se usó.
+            .child(session_tree::icon_slot(small_badge(info.harness, px(14.))))
             .child(
                 v_flex()
                     .flex_1()
@@ -3181,20 +3208,21 @@ impl ProjectView {
                                     .text_color(if selected || unseen || busy { style::text() } else { style::muted() })
                                     .child(title),
                             )
+                            .children(status_mark(tab_id, mark, info.status == "error"))
                             .when_some(pr, |d, (n, conflicts)| {
+                                let color = if conflicts { style::warn() } else { style::muted() };
                                 d.child(
                                     h_flex()
                                         .id(("session-pr", tab_id))
                                         .flex_none()
                                         .gap_0p5()
                                         .items_center()
-                                        .text_xs()
-                                        .text_color(style::muted())
+                                        .text_size(px(11.))
+                                        .text_color(color)
                                         .cursor_pointer()
                                         .hover(|d| d.text_color(style::text()))
-                                        .child(icons::ui("git-pull-request", px(11.), style::muted()))
+                                        .child(icons::ui(if conflicts { "git-merge-conflict" } else { "git-pull-request" }, px(11.), color))
                                         .child(format!("{n}"))
-                                        .when(conflicts, |d| d.child(icons::ui("git-merge-conflict", px(10.), style::muted())))
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
@@ -3202,19 +3230,20 @@ impl ProjectView {
                                         })),
                                 )
                             })
-                            // Trabaja en otra rama; en la que está abierta, el nombre va debajo.
-                            .when(!selected && self.own_branch(&info).is_some(), |d| d.child(icons::ui("git-branch", px(11.), style::faint())))
-                            .child(small_badge(info.harness, px(13.)))
-                            .child(div().flex_none().min_w(px(22.)).text_right().text_size(px(11.)).text_color(style::faint()).child(when)),
+                            .when(spot.pinned, |d| d.child(icons::ui("pin", px(11.), style::faint())))
+                            .children(when.map(|when| div().flex_none().min_w(px(22.)).text_right().text_size(px(11.)).text_color(style::faint()).child(when)))
+                            .children(spot.opened.as_ref().map(|o| self.fold_arrow(&info.uid, o, cx))),
                     )
                     .children(doing),
             )
             .child(
                 h_flex()
                     .absolute()
-                    .right(px(4.))
-                    .top(px(2.))
-                    .px_1()
+                    // La flecha queda a la vista: también se usa con el cursor encima.
+                    .right(px(if spot.opened.is_some() { 26. } else { 4. }))
+                    .top(px(4.))
+                    .pl_2()
+                    .pr_1()
                     .gap_0p5()
                     .items_center()
                     .rounded_sm()
@@ -3259,6 +3288,8 @@ impl ProjectView {
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| this.open_row_menu(tab_id, triage::RowMenu::Actions, window, cx)),
             )
+            .drag_over::<DraggedSession>(|s, _, _, _| s.bg(style::accent_alpha(0.18)))
+            .on_drop(cx.listener(move |this, d: &DraggedSession, _, cx| this.drop_on_session(&d.uid, &onto, cx)))
             .child(
                 Menu::new(
                     "row-menu",
@@ -3268,7 +3299,7 @@ impl ProjectView {
                 .over_web(),
             )
             .into_any_element();
-        let row = self.with_subagents(row, i, tab, last, more, cx);
+        let row = self.with_subagents(row, i, tab, spot.depth, cx);
         // Al cambiar de grupo entra con un fundido corto en su sitio nuevo.
         let id = SharedString::from(format!("row-in-{tab_id}-{section:?}"));
         Some(crate::motion::fade_in(div().child(row), id, crate::motion::FAST).into_any_element())
@@ -3289,15 +3320,14 @@ impl ProjectView {
     }
 
     /// Debajo de la sesión: una línea plegable con sus subagentes.
-    fn with_subagents(&self, row: AnyElement, i: usize, tab: &Tab, last: &[bool], more: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn with_subagents(&self, row: AnyElement, i: usize, tab: &Tab, depth: usize, cx: &mut Context<Self>) -> AnyElement {
         let subs = self.session_subagents(tab, cx);
         if subs.is_empty() {
             return row;
         }
         let tab_id = tab.id;
-        // Las líneas del árbol siguen de largo junto a estas filas.
-        let indent = session_tree::INDENT * last.len() as f32;
-        let lines = || session_tree::branches(&[last, &[!more]].concat(), false);
+        // Bajo el título de la sesión.
+        let indent = 8. + session_tree::INDENT * (depth + 1) as f32;
         let uid = match &tab.kind {
             TabKind::Terminal { view, .. } => view.read(cx).uid.clone(),
             TabKind::Chat { view, .. } => view.read(cx).uid.clone(),
@@ -3320,9 +3350,7 @@ impl ProjectView {
             .child(
                 h_flex()
                     .id(("subagents", tab_id))
-                    .relative()
-                    .children(lines())
-                    .pl(px(26. + indent))
+                    .pl(px(indent))
                     .pr_2()
                     .py(px(1.))
                     .gap_1()
@@ -3362,9 +3390,7 @@ impl ProjectView {
                     let doing = a.doing.clone().filter(|_| a.running());
                     h_flex()
                         .id(SharedString::from(format!("subagent-{tab_id}-{k}")))
-                        .relative()
-                        .children(lines())
-                        .pl(px(38. + indent))
+                        .pl(px(indent + 15.))
                         .pr_2()
                         .py(px(1.))
                         .gap_1p5()
@@ -3392,7 +3418,7 @@ impl ProjectView {
                         }))
                         .into_any_element()
                 }))
-                .when(more > 0, |d| d.child(div().relative().children(lines()).pl(px(38. + indent)).text_xs().text_color(style::faint()).child(format!("+{more} more"))))
+                .when(more > 0, |d| d.child(div().pl(px(indent + 15.)).text_xs().text_color(style::faint()).child(format!("+{more} more"))))
             })
             .into_any_element()
     }
