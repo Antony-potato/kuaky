@@ -426,7 +426,9 @@ fn clean_term_title(raw: &str) -> Option<String> {
         .trim()
         .trim_start_matches(|c: char| matches!(c, '✳' | '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏' | '⠐' | '⠂' | '⠁' | '⠈' | '⠠' | '⠄' | '•' | '·'))
         .trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    // En Windows el primer título es la ruta del shell: "Administrator: C:\…\pwsh.exe".
+    let program = trimmed.to_ascii_lowercase().ends_with(".exe");
+    (!trimmed.is_empty() && !program).then(|| trimmed.to_string())
 }
 
 fn hsla(c: Rgb) -> Hsla {
@@ -636,8 +638,14 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::size_for_bounds;
+    use super::{clean_term_title, size_for_bounds};
     use gpui_kit::px;
+
+    #[test]
+    fn the_shell_program_is_not_a_title() {
+        assert_eq!(clean_term_title("✳ Fix login ").as_deref(), Some("Fix login"));
+        assert_eq!(clean_term_title(r"Administrator: C:\Program Files\PowerShell\7\pwsh.exe"), None);
+    }
 
     #[test]
     fn ignores_zero_and_hidden_bounds() {

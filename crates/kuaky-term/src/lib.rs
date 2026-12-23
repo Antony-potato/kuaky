@@ -9,7 +9,7 @@ mod palette;
 
 pub use alacritty_terminal::event::Event as RawEvent;
 pub use keys::{Key, key_to_bytes};
-pub use palette::Rgb;
+pub use palette::{Rgb, set_light_colors};
 
 use alacritty_terminal::{
     event::{Event, EventListener, Notify, OnResize, WindowSize},
@@ -171,7 +171,14 @@ impl Terminal {
                 None
             }
             Event::ColorRequest(index, format) => {
-                let rgb = palette::color_for_index(index);
+                let (text, back) = palette::light_colors().unwrap_or((palette::FOREGROUND, palette::BACKGROUND));
+                // Con el fondo, los agentes deciden si usar colores claros u oscuros.
+                let rgb = match index {
+                    i if i == NamedColor::Foreground as usize => text,
+                    i if i == NamedColor::Background as usize => back,
+                    i if i == NamedColor::Cursor as usize => palette::CURSOR,
+                    i => palette::color_for_index(i),
+                };
                 self.write(
                     format(alacritty_terminal::vte::ansi::Rgb { r: rgb.r, g: rgb.g, b: rgb.b }).into_bytes(),
                 );
@@ -295,6 +302,8 @@ impl Terminal {
         let mut lines = vec![vec![Cell::default(); cols]; rows];
         let offset = content.display_offset as i32;
         let selection = content.selection;
+        let light = palette::light_colors();
+        let base = light.unwrap_or((palette::FOREGROUND, palette::BACKGROUND));
 
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + offset;
@@ -307,26 +316,30 @@ impl Terminal {
                 lines[row as usize][col].spacer = true;
                 continue;
             }
-            let mut fg = resolve(cell.fg, content.colors, true);
+            let mut fg = resolve(cell.fg, content.colors, true, base);
             let mut bg = match cell.bg {
                 Color::Named(NamedColor::Background) => None,
-                other => Some(resolve(other, content.colors, false)),
+                other => Some(resolve(other, content.colors, false, base)),
             };
             if cell.flags.contains(Flags::BOLD) {
                 if let Color::Named(n) = cell.fg {
                     if (n as usize) < 8 {
-                        fg = resolve(Color::Indexed(n as u8 + 8), content.colors, true);
+                        fg = resolve(Color::Indexed(n as u8 + 8), content.colors, true, base);
                     }
                 }
             }
             if cell.flags.contains(Flags::INVERSE) {
-                let old_bg = bg.unwrap_or(palette::BACKGROUND);
+                let old_bg = bg.unwrap_or(base.1);
                 bg = Some(fg);
                 fg = old_bg;
             }
             let selected = selection.is_some_and(|s| s.contains(indexed.point));
             if selected {
                 bg = Some(palette::SELECTION);
+            }
+            // Los bloques dibujan imágenes y barras: su color no es texto.
+            if light.is_some() && !matches!(cell.c, '\u{2580}'..='\u{259f}' | '\u{e0b0}'..='\u{e0d4}') {
+                fg = palette::legible(fg, bg.unwrap_or(base.1));
             }
             lines[row as usize][col] = Cell {
                 ch: if cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c },
@@ -402,7 +415,7 @@ pub struct Snapshot {
     pub scrolled_back: bool,
 }
 
-fn resolve(color: Color, colors: &alacritty_terminal::term::color::Colors, is_fg: bool) -> Rgb {
+fn resolve(color: Color, colors: &alacritty_terminal::term::color::Colors, is_fg: bool, base: (Rgb, Rgb)) -> Rgb {
     match color {
         Color::Spec(rgb) => Rgb { r: rgb.r, g: rgb.g, b: rgb.b },
         Color::Indexed(i) => colors[i as usize]
@@ -414,16 +427,16 @@ fn resolve(color: Color, colors: &alacritty_terminal::term::color::Colors, is_fg
                 return Rgb { r: c.r, g: c.g, b: c.b };
             }
             match n {
-                NamedColor::Foreground | NamedColor::BrightForeground => palette::FOREGROUND,
-                NamedColor::Background => palette::BACKGROUND,
+                NamedColor::Foreground | NamedColor::BrightForeground => base.0,
+                NamedColor::Background => base.1,
                 NamedColor::Cursor => palette::CURSOR,
                 NamedColor::DimForeground => palette::DIM_FOREGROUND,
                 _ if idx < 16 => palette::color_for_index(idx),
                 _ if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&idx) => {
                     palette::color_for_index(idx - NamedColor::DimBlack as usize).dim()
                 }
-                _ if is_fg => palette::FOREGROUND,
-                _ => palette::BACKGROUND,
+                _ if is_fg => base.0,
+                _ => base.1,
             }
         }
     }

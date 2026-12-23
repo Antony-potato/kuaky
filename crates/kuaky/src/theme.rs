@@ -526,6 +526,9 @@ pub fn apply(window: Option<&Window>, cx: &mut App) {
     }
     let (name, mut palette, kit, dark) = (theme.name.clone(), theme.palette.clone(), theme.kit.clone(), theme.is_dark());
     palette.display_font = installed_font(&palette.display_candidates, cx);
+    let part = |v: f32| (v * 255.).round() as u8;
+    let term = |c: Rgba| kuaky_term::Rgb { r: part(c.r), g: part(c.g), b: part(c.b) };
+    kuaky_term::set_light_colors((!dark).then(|| (term(palette.text), term(palette.background))));
     *ACTIVE.write().unwrap_or_else(|e| e.into_inner()) = palette;
     cx.global_mut::<Registry>().active = name;
 
