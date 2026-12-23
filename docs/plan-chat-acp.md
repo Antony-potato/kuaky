@@ -31,7 +31,7 @@ automáticas entre sesiones ([plan-mapa-agentes.md](plan-mapa-agentes.md)).
 
 | Agente | Cómo habla ACP | Estado en kuaky |
 |---|---|---|
-| Claude Code | Adaptador `claude-agent-acp` (Zed). Ya instalado por Zed; `find_agent` lo encuentra | Handshake real probado |
+| Claude Code | Adaptador `claude-agent-acp`. kuaky baja el suyo de los releases oficiales y lo mantiene al día (`claude_updates.rs`); mientras tanto usa el de Zed si está | Probado con una conversación real, también al pasar de una versión a otra |
 | Antigravity | Modo propio: `agy acp` | Detectado; falta probar sesión real |
 | Codex | Adaptador `codex-acp` (Zed). Requiere instalar Codex y el adaptador | No instalado |
 

@@ -232,8 +232,8 @@ impl Harness {
 
 /// Adaptador ACP de Codex (versión fija, la misma que ofrece el registro de Zed).
 const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp@2.10.0";
-/// Adaptador ACP de Claude Code (versión fija, la misma que ofrece el registro de Zed).
-const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp@0.99.1";
+/// Adaptador ACP de Claude Code, mientras `claude_updates` baja el suyo.
+const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp@0.119.2";
 
 const SESSION_COLORS: &[(&str, u32)] = &[
     ("Teal", 0x5eead4),
@@ -760,6 +760,8 @@ impl ProjectView {
         this.start_map_refresh(cx);
         this.load_open_sections(cx);
         this.detect_agents(cx);
+        crate::claude_updates::ensure_started(cx);
+        this._subs.push(cx.observe_global::<crate::claude_updates::Updates>(|this, cx| this.detect_agents(cx)));
         this.start_git_refresh(cx);
         this.start_pr_refresh(cx);
         this.start_pr_watch(window, cx);
@@ -1086,6 +1088,7 @@ impl ProjectView {
         for view in self.all_chats() {
             view.update(cx, |v, cx| {
                 v.agents = agents.clone();
+                v.renew_agent(false, cx);
                 cx.notify();
             });
         }
@@ -1287,7 +1290,10 @@ impl ProjectView {
                     return;
                 }
                 let first = std::env::var("KUAKY_DEMO_FIRST").unwrap_or_else(|_| "[quick] Queue edits offline and sync them on reconnect".into());
-                view.update(cx, |v, cx| v.submit_text(first, cx));
+                // Vacío: el chat se queda sin estrenar.
+                if !first.is_empty() {
+                    view.update(cx, |v, cx| v.submit_text(first, cx));
+                }
                 cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor().timer(Duration::from_secs(3)).await;
                     let _ = this.update_in(cx, |this, window, cx| match what.as_str() {
@@ -1301,6 +1307,14 @@ impl ProjectView {
                         }
                         "select" | "select-quote" | "keys" => {}
                         "quote" => view.update(cx, |v, cx| v.demo_quote(cx)),
+                        // Llega otra versión del agente (KUAKY_DEMO_NEW_AGENT) con el chat abierto.
+                        "renew" => {
+                            let program = PathBuf::from(std::env::var("KUAKY_DEMO_NEW_AGENT").unwrap_or_default());
+                            if let Some((old, _)) = this.chat_agents.get_mut(&Harness::Claude) {
+                                *old = program;
+                            }
+                            this.sync_chat_agents(cx);
+                        }
                         "side" => this.open_side_chat(&view, "The queue drains oldest first.", window, cx),
                         "queue" | "steer" => view.update(cx, |v, cx| {
                             v.submit_text("[slow] Now add tests for the reconnect path".into(), cx);

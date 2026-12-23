@@ -61,20 +61,15 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
 
 /// Busca la CLI de un agente: primero en el PATH de login y luego en las
 /// carpetas donde otros editores instalan agentes (p. ej. Zed guarda Claude
-/// Code en `external_agents/registry/claude-acp/<versión>/claude`).
+/// Code en `external_agents/registry/claude-acp/<versión>/claude`) y en la de los que
+/// baja kuaky ([`own_agents_dir`]).
 pub fn find_agent(name: &str) -> Option<PathBuf> {
     if let Some(p) = find_program(name) {
         return Some(p);
     }
     let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for registry in zed_agent_registries() {
-        let Ok(agents) = std::fs::read_dir(&registry) else { continue };
-        for agent in agents.filter_map(Result::ok) {
-            let Ok(versions) = std::fs::read_dir(agent.path()) else { continue };
-            candidates.extend(versions.filter_map(Result::ok).map(|v| v.path().join(&exe)).filter(|p| p.is_file()));
-        }
-    }
+    let registries = zed_agent_registries().into_iter().chain([own_agents_dir()]);
+    let mut candidates: Vec<PathBuf> = newest_in(registries, &exe).into_iter().collect();
     let home = home_dir();
     candidates.extend(
         [".claude/local", ".local/bin", ".bun/bin", ".npm-global/bin"]
@@ -84,6 +79,42 @@ pub fn find_agent(name: &str) -> Option<PathBuf> {
     );
     // La versión instalada más reciente.
     candidates.into_iter().max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+/// La versión más alta de `exe` en carpetas con la forma `<registro>/<agente>/<versión>/<exe>`.
+/// Las que empiezan con punto son descargas a medias.
+fn newest_in(registries: impl IntoIterator<Item = PathBuf>, exe: &str) -> Option<PathBuf> {
+    let inside = |dir: PathBuf| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok);
+        entries.filter(|e| !e.file_name().to_string_lossy().starts_with('.')).map(|e| e.path())
+    };
+    registries
+        .into_iter()
+        .flat_map(inside)
+        .flat_map(inside)
+        .map(|version| version.join(exe))
+        .filter(|p| p.is_file())
+        .max_by_key(|p| agent_version(p))
+}
+
+/// La versión de un agente según su carpeta: `0.119.2` (kuaky) o `v_0.110.0_11b2…` (Zed).
+pub fn agent_version(program: &std::path::Path) -> Vec<u64> {
+    let folder = program.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy();
+    let number = folder.trim_start_matches(['v', '_']).split('_').next().unwrap_or_default();
+    number.split('.').map_while(|n| n.parse().ok()).collect()
+}
+
+/// Donde kuaky guarda los agentes que baja: `<agente>/<versión>/`.
+pub fn own_agents_dir() -> PathBuf {
+    let home = home_dir();
+    let data = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData/Local"))
+    } else {
+        home.join(".local/share")
+    };
+    data.join("kuaky/agents")
 }
 
 fn zed_agent_registries() -> Vec<PathBuf> {
@@ -129,4 +160,26 @@ pub fn command(program: &str) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{agent_version, newest_in};
+    use std::path::Path;
+
+    #[test]
+    fn picks_the_highest_agent_version() {
+        assert_eq!(agent_version(Path::new("/x/claude-acp/v_0.110.0_11b278_d8e7/claude-agent-acp")), [0, 110, 0]);
+        assert_eq!(agent_version(Path::new("/x/claude-acp/0.119.2/claude-agent-acp")), [0, 119, 2]);
+
+        let root = std::env::temp_dir().join(format!("kuaky-agents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["zed/claude-acp/v_0.99.1_aa", "own/claude-acp/0.119.2", "own/claude-acp/0.119.10", "own/.download/0.200.0"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("agent"), "").unwrap();
+        }
+        let found = newest_in([root.join("zed"), root.join("own"), root.join("missing")], "agent");
+        assert_eq!(found, Some(root.join("own/claude-acp/0.119.10/agent")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

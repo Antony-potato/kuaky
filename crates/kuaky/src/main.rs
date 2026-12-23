@@ -8,6 +8,7 @@ mod agent_tasks;
 mod app;
 mod canvas_view;
 mod chat_view;
+mod claude_updates;
 mod conflict_view;
 mod diff_view;
 mod file_tree;

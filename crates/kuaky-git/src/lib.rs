@@ -10,7 +10,7 @@ pub mod watch;
 
 pub use actions::{Workflow, WorkflowInput, WorkflowRun};
 pub use conflicts::{ConflictBlock, ConflictChoice, ConflictFile};
-pub use env::{command, find_agent, find_program, login_path, shell_command};
+pub use env::{agent_version, command, find_agent, find_program, login_path, own_agents_dir, shell_command};
 pub use graph::{GraphCommit, GraphRow, LaneEdge, RefBadge, RefKind};
 pub use parse::{Branch, Change, ChangeKind, Commit, PrDetail, PullRequest, Worktree};
 

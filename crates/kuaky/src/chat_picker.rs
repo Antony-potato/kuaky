@@ -1,7 +1,7 @@
 //! Un solo botón para el agente, el modelo y el esfuerzo del chat.
 
 use super::*;
-use crate::project::harness_badge;
+use crate::project::{Harness, harness_badge};
 
 /// Id de este menú en `open_config` (comparte el "solo uno abierto" con las demás opciones).
 const PICKER: &str = "kuaky:picker";
@@ -65,6 +65,39 @@ impl ChatView {
                 })
                 .into_any_element(),
         )
+    }
+
+    /// Bajo los modelos: si se está bajando otra versión de Claude Code, o ya está lista y este
+    /// chat sigue con la anterior (los modelos nuevos solo salen con la nueva).
+    fn update_note(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::claude_updates::Status;
+        let note = |text: String| div().px_3().py_1p5().border_t_1().border_color(style::border()).text_xs().text_color(style::muted()).whitespace_normal().child(text);
+        if self.newer_program().is_some() && !self.asleep {
+            if self.status != ChatStatus::Ready {
+                return Some(note(format!("A new {} is ready. You can switch when this turn ends.", self.launch.label)).into_any_element());
+            }
+            return Some(
+                note(format!("A new {} is ready. Click to use it here: the conversation stays, but anything the agent left running stops.", self.launch.label))
+                    .id("picker-renew")
+                    .cursor_pointer()
+                    .text_color(style::text())
+                    .hover(|d| d.bg(style::panel_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_config = None;
+                        this.renew_agent(true, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if self.launch.harness != Harness::Claude {
+            return None;
+        }
+        match crate::claude_updates::status(cx) {
+            Status::Idle => None,
+            Status::Downloading => Some(note("Downloading the new Claude Code. New models show up here when it's ready.".into()).into_any_element()),
+            Status::Failed(e) => Some(note(format!("Could not update Claude Code: {e}")).into_any_element()),
+        }
     }
 
     fn picker_menu(&self, switchable: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -141,6 +174,7 @@ impl ChatView {
                         )),
                     }),
             )
+            .children(self.update_note(cx))
             .when_some(effort, |d, opt| {
                 d.child(
                     v_flex().p_1().border_t_1().border_color(style::border()).child(heading("Effort")).child(

@@ -622,6 +622,37 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Otra versión del agente de este chat, instalada después de abrirlo.
+    fn newer_program(&self) -> Option<&ChatAgent> {
+        self.agents.iter().find(|a| a.harness == self.launch.harness && a.program != self.launch.program)
+    }
+
+    /// Pasa a la versión nueva del agente, sin avisos y con la misma conversación. Solo, si aquí
+    /// no se ha mandado nada desde que conectó: después puede tener algo corriendo de fondo, y
+    /// se cambia al dormirse o cuando lo pidas (`asked`).
+    pub(crate) fn renew_agent(&mut self, asked: bool, cx: &mut Context<Self>) {
+        let quiet = self.status == ChatStatus::Ready
+            && self.client.is_some()
+            && self.switching.is_none()
+            && self.pending_agent.is_none()
+            && self.queue.is_empty()
+            && !self.is_waiting_permission()
+            && (asked || self.turns.iter().all(|t| t.started.is_none()));
+        if !quiet || self.newer_program().is_none() {
+            return;
+        }
+        tracing::info!(agent = self.launch.label, "hay una versión nueva del agente: se reabre");
+        // El `Exited` que manda el proceso al morir es de una conexión vieja.
+        self.conn += 1;
+        self.client = None;
+        if self.has_turns() {
+            self.asleep = true;
+            self.wake(cx);
+        } else {
+            self.retry_connect(cx);
+        }
+    }
+
     /// Vuelve a abrir un agente dormido, sin avisos en la conversación.
     fn wake(&mut self, cx: &mut Context<Self>) {
         if !self.asleep || self.status == ChatStatus::Connecting {
@@ -647,7 +678,7 @@ impl ChatView {
         self.turns.iter().rev().find_map(|t| t.user.as_ref().map(|u| u.at))
     }
 
-    fn connect(&self, cx: &mut Context<Self>) {
+    fn connect(&mut self, cx: &mut Context<Self>) {
         self.connect_with(false, cx);
     }
 
@@ -665,7 +696,10 @@ impl ChatView {
         self.connect_with(true, cx);
     }
 
-    fn connect_with(&self, again: bool, cx: &mut Context<Self>) {
+    fn connect_with(&mut self, again: bool, cx: &mut Context<Self>) {
+        if let Some(newer) = self.newer_program() {
+            (self.launch.program, self.launch.args) = (newer.program.clone(), newer.args.clone());
+        }
         let mut launch = self.launch.clone();
         if again {
             launch.resume = self.session.clone().or(launch.resume);

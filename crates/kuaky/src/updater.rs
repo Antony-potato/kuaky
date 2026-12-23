@@ -52,7 +52,7 @@ struct Asset {
 }
 
 /// `1.2.10` > `1.2.9`; ignora una `v` al principio y lo que va tras `-`.
-fn newer(candidate: &str, current: &str) -> bool {
+pub(crate) fn newer(candidate: &str, current: &str) -> bool {
     let parse = |v: &str| -> Vec<u64> {
         v.trim_start_matches('v').split('-').next().unwrap_or("").split('.').map(|p| p.parse().unwrap_or(0)).collect()
     };
