@@ -52,6 +52,10 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
 
+# Ícono y nombre dentro de `kuaky.exe` (`build.rs`). Es la misma versión que ya usa GPUI.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
 [features]
 # Modo de desarrollo: KUAKY_SCREENSHOT=archivo.png guarda una captura de la ventana y cierra.
 screenshot = ["gpui-kit/test-support"]
