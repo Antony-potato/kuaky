@@ -43,6 +43,8 @@ pub use chat_usage::PlanUsage;
 pub use chat_thread::saved_exchange;
 #[path = "chat_box.rs"]
 mod chat_box;
+#[path = "chat_offscreen.rs"]
+mod chat_offscreen;
 #[path = "chat_place.rs"]
 mod chat_place;
 #[path = "chat_find.rs"]
@@ -404,7 +406,7 @@ pub struct ChatView {
     arrived: RefCell<HashMap<String, Instant>>,
     /// El texto ya procesado de cada respuesta (turno, posición). Si lo guardara la ventana se
     /// perdería al salir del chat, y al volver una respuesta larga saldría vacía un cuadro.
-    texts: RefCell<HashMap<(usize, usize), (SharedString, Entity<TextViewState>)>>,
+    texts: RefCell<HashMap<(usize, usize), (SharedString, Entity<TextViewState>, Subscription)>>,
     /// Se acaba de volver a este chat: lo que ya tenía no entra otra vez.
     returning: Cell<bool>,
     detail: Detail,
@@ -416,6 +418,8 @@ pub struct ChatView {
     suggestion_ix: usize,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
+    /// Altos de los mensajes, para no armar los que no se ven.
+    offscreen: RefCell<chat_offscreen::Offscreen>,
     /// Seguir el final mientras llega texto. Lo apaga subir con la rueda;
     /// lo enciende volver al final, "Jump to latest" o mandar un mensaje.
     stick_bottom: bool,
@@ -548,6 +552,7 @@ impl ChatView {
             suggestion_ix: 0,
             input,
             scroll: ScrollHandle::new(),
+            offscreen: RefCell::default(),
             stick_bottom: true,
             settle_frames: 2,
             reconnects: Vec::new(),
@@ -1366,7 +1371,7 @@ impl ChatView {
             }
         }
         self.stick_bottom = false;
-        self.scroll.scroll_to_top_of_item(ti);
+        self.jump_to(ti);
         cx.notify();
     }
 
@@ -1835,14 +1840,14 @@ impl ChatView {
             prompts.iter().find(|&&i| i > top).copied().unwrap_or(*prompts.last().unwrap())
         };
         self.stick_bottom = false;
-        self.scroll.scroll_to_top_of_item(target);
+        self.jump_to(target);
         cx.notify();
     }
 
     fn go_to(&mut self, index: usize, cx: &mut Context<Self>) {
         self.prompt_list = false;
         self.stick_bottom = false;
-        self.scroll.scroll_to_top_of_item(index);
+        self.jump_to(index);
         cx.notify();
     }
 
@@ -2336,9 +2341,15 @@ impl ChatView {
     /// El texto procesado de la respuesta `(ti, ii)`, al día con lo que haya llegado.
     fn answer_text(&self, ti: usize, ii: usize, text: &SharedString, cx: &mut Context<Self>) -> Entity<TextViewState> {
         let mut texts = self.texts.borrow_mut();
-        let (known, state) = texts
-            .entry((ti, ii))
-            .or_insert_with(|| (text.clone(), cx.new(|cx| TextViewState::markdown(text, cx))));
+        let (known, state, _) = texts.entry((ti, ii)).or_insert_with(|| {
+            let state = cx.new(|cx| TextViewState::markdown(text, cx));
+            let sub = cx.observe(&state, move |this, _, cx| {
+                if this.offscreen.borrow_mut().forget(ti) {
+                    cx.notify();
+                }
+            });
+            (text.clone(), state, sub)
+        });
         // Se pregunta en cada cuadro: si es la misma cadena no hace falta compararla.
         if known.as_ptr() != text.as_ptr() || known.len() != text.len() {
             *known = text.clone();
@@ -3227,6 +3238,7 @@ impl Render for ChatView {
             .flatten();
 
         let count = turns.len();
+        let gaps = self.gaps(turns, window, cx);
         let conversation = div()
             .id("chat-scroll")
             .flex_1()
@@ -3270,7 +3282,10 @@ impl Render for ChatView {
                         }),
                 )
             })
-            .children(turns.iter().enumerate().map(|(i, t)| self.render_turn(i, t, i < live_upto, i + 1 == count, cx)));
+            .children(turns.iter().enumerate().map(|(i, t)| match gaps[i] {
+                Some(height) => div().w_full().h(height).into_any_element(),
+                None => self.render_turn(i, t, i < live_upto, i + 1 == count, cx),
+            }));
         self.texts.borrow_mut().retain(|(ti, ii), _| turns.get(*ti).is_some_and(|t| *ii < t.items.len()));
         self.returning.set(false);
         if self.status != ChatStatus::Running {

@@ -158,7 +158,7 @@ impl ChatView {
             return;
         };
         self.stick_bottom = false;
-        self.scroll.scroll_to_top_of_item(hit.turn);
+        self.jump_to(hit.turn);
         if let Some(view) = view {
             view.update(cx, |s, cx| {
                 let _ = s.reveal_range(hit.range, cx);
