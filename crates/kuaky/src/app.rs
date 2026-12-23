@@ -2,6 +2,7 @@
 
 use crate::home::{HomeEvent, HomeView, tilde};
 use crate::icons;
+use crate::palette::{Entry, Group, Icon, Palette, PaletteEvent, Run};
 use crate::project::{OpenBrowser, ProjectView, SearchProject};
 use crate::settings::{SettingsEvent, SettingsView};
 use crate::state;
@@ -12,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
 
-actions!(kuaky, [Quit, GoHome, OpenFolder, OpenSettings, Hide, HideOthers, ShowAll, Minimize, Zoom, OpenRepo, NextProject, PrevProject, CloseProject]);
+actions!(kuaky, [Quit, GoHome, OpenFolder, OpenSettings, Hide, HideOthers, ShowAll, Minimize, Zoom, OpenRepo, NextProject, PrevProject, CloseProject, OpenPalette]);
 
 const REPO_URL: &str = "https://github.com/Antony-potato/kuaky";
 
@@ -52,6 +53,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-alt-right", NextProject, None),
         KeyBinding::new("cmd-alt-left", PrevProject, None),
         KeyBinding::new("cmd-shift-w", CloseProject, None),
+        KeyBinding::new("cmd-k", OpenPalette, None),
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
@@ -60,6 +62,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-,", OpenSettings, Some("!Terminal")),
         KeyBinding::new("ctrl-alt-right", NextProject, None),
         KeyBinding::new("ctrl-alt-left", PrevProject, None),
+        KeyBinding::new("ctrl-k", OpenPalette, Some("!Terminal")),
     ]);
     set_menus(cx);
 }
@@ -80,6 +83,7 @@ fn set_menus(cx: &mut App) {
         ]),
         Menu::new("File").items([
             MenuItem::action("Open Folder…", OpenFolder),
+            MenuItem::action("Command Palette…", OpenPalette),
             MenuItem::action("Quick Open…", QuickOpenFile),
             MenuItem::action("Search in Project…", SearchProject),
             MenuItem::action("Browser", OpenBrowser),
@@ -125,6 +129,8 @@ pub struct KuakyApp {
     /// Observer of each open project (same order as `projects`).
     project_subs: Vec<Subscription>,
     settings: Option<Entity<SettingsView>>,
+    /// Buscador ⌘K abierto.
+    palette: Option<(Entity<Palette>, Subscription)>,
     /// Memoria de kuaky y sus agentes (se mide cada 5 s).
     memory: Option<crate::memory::Usage>,
     _subscriptions: Vec<Subscription>,
@@ -158,6 +164,7 @@ impl KuakyApp {
             active: None,
             project_subs: Vec::new(),
             settings: None,
+            palette: None,
             memory: None,
             _subscriptions: vec![sub, obs, appearance],
         };
@@ -194,6 +201,18 @@ impl KuakyApp {
             }
             if std::env::var("KUAKY_DEMO_HOME").is_ok() {
                 this.activate(None, window, cx);
+            }
+            if let Ok(query) = std::env::var("KUAKY_DEMO_PALETTE") {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.toggle_palette(window, cx);
+                        if let Some((p, _)) = &this.palette {
+                            p.update(cx, |p, cx| p.demo_query(query, window, cx));
+                        }
+                    });
+                })
+                .detach();
             }
             if std::env::var("KUAKY_DEMO_SETTINGS").is_ok() {
                 this.toggle_settings(window, cx);
@@ -385,6 +404,76 @@ impl KuakyApp {
         cx.notify();
     }
 
+    fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
+            return;
+        }
+        let current = self.current().cloned();
+        let mut entries = Vec::new();
+        // Primero lo del proyecto a la vista.
+        if let Some(p) = &current {
+            entries.extend(p.read(cx).palette_entries(None, cx));
+        }
+        for p in self.projects.iter().filter(|p| Some(*p) != current.as_ref()) {
+            let name = project_name(p.read(cx).root());
+            entries.extend(p.read(cx).palette_entries(Some(&name), cx));
+        }
+        entries.push(Entry::action("folder-open", "Open folder…", "", Run::OpenFolder));
+        entries.push(Entry::action("house", "Home", "", Run::Home));
+        entries.push(Entry::action("settings", "Settings", "", Run::Settings));
+        let shown = current.as_ref().map(|p| p.read(cx).root().to_path_buf());
+        let open: Vec<PathBuf> = self.projects.iter().map(|p| p.read(cx).root().to_path_buf()).collect();
+        let recent = state::get(cx).recent.iter().map(|r| PathBuf::from(&r.path)).filter(|p| !open.contains(p) && p.is_dir()).collect::<Vec<_>>();
+        entries.extend(open.iter().chain(&recent).filter(|p| Some(*p) != shown.as_ref()).map(|p| Entry {
+            group: Group::Projects,
+            icon: Icon::Ui("folder"),
+            title: project_name(p),
+            detail: tilde(p),
+            run: Run::Project(p.clone()),
+        }));
+        let view = cx.new(|cx| Palette::new(entries, shown, window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _, ev: &PaletteEvent, window, cx| {
+            this.close_palette(window, cx);
+            if let PaletteEvent::Run(run) = ev {
+                this.run_palette(run.clone(), window, cx);
+            }
+        });
+        self.palette = Some((view, sub));
+        cx.notify();
+    }
+
+    /// Cierra el buscador y devuelve el teclado a donde estaba.
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_none() {
+            return;
+        }
+        if let Some(project) = self.current().cloned() {
+            project.update(cx, |p, cx| p.focus_active(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn run_palette(&mut self, run: Run, window: &mut Window, cx: &mut Context<Self>) {
+        match run {
+            Run::Project(path) => self.open_project(path, window, cx),
+            Run::Session { root, uid } => {
+                self.open_project(root, window, cx);
+                if let Some(p) = self.current().cloned() {
+                    p.update(cx, |p, cx| p.go_to_session(&uid, window, cx));
+                }
+            }
+            Run::OpenFolder => self.pick_folder(window, cx),
+            Run::Home => self.go_home(window, cx),
+            Run::Settings => self.toggle_settings(window, cx),
+            other => {
+                if let Some(p) = self.current().cloned() {
+                    p.update(cx, |p, cx| p.run_palette(other, window, cx));
+                }
+            }
+        }
+    }
+
     fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -486,7 +575,7 @@ impl KuakyApp {
         let mac = cfg!(target_os = "macos");
         let home_tip: SharedString = if mac { "Home (⌘⇧H)".into() } else { "Home (Ctrl+Shift+H)".into() };
         let settings_tip: SharedString = if mac { "Settings (⌘,)".into() } else { "Settings (Ctrl+,)".into() };
-        let search_tip: SharedString = if mac { "Search in project (⌘⇧F)".into() } else { "Search in project (Ctrl+Shift+F)".into() };
+        let search_keys = if mac { "⌘K" } else { "Ctrl+K" };
         let open_tip: SharedString = if mac { "Open folder (⌘O)".into() } else { "Open folder (Ctrl+O)".into() };
         let has_project = self.active.is_some();
         let on_home = self.active.is_none();
@@ -592,14 +681,11 @@ impl KuakyApp {
                         .text_xs()
                         .text_color(style::muted())
                         .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-                        .tooltip(move |window, cx| Tooltip::new(search_tip.clone()).build(window, cx))
+                        .tooltip(|window, cx| Tooltip::new("Search sessions, files and actions").build(window, cx))
                         .child(icons::ui("search", px(13.), style::muted()))
+                        .child(search_keys)
                         .occlude().on_mouse_down(MouseButton::Left, no_drag)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(project) = this.current().cloned() {
-                                project.update(cx, |p, cx| p.open_search_tab(window, cx));
-                            }
-                        })),
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(window, cx))),
                 )
                 .when(has_project, |d| {
                     let hidden = self.current().is_some_and(|p| !p.read(cx).right_column_shown(cx));
@@ -736,6 +822,7 @@ impl Render for KuakyApp {
             }))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.pick_folder(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.toggle_settings(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenPalette, window, cx| this.toggle_palette(window, cx)))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             // Un clic en kuaky devuelve el teclado si lo tenía el lienzo o el navegador.
             .capture_any_mouse_down(|_, _, _| crate::webview::release_focus())
@@ -771,7 +858,24 @@ impl Render for KuakyApp {
                         .with_animation("settings-in", crate::motion::once(crate::motion::FAST), |d, t| d.opacity(t)),
                 )
             })
-            .when(self.settings.is_some(), |d| {
+            .when_some(self.palette.as_ref().map(|(p, _)| p.clone()), |d, view| {
+                d.child(
+                    div()
+                        .id("palette-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .flex()
+                        .justify_center()
+                        .items_start()
+                        .pt(px(96.))
+                        .bg(style::soft(style::bg(), 0.55))
+                        .on_click(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
+                        .child(div().id("palette-box").on_click(|_, _, cx| cx.stop_propagation()).child(view))
+                        .with_animation("palette-in", crate::motion::once(crate::motion::FAST), |d, t| d.opacity(t)),
+                )
+            })
+            .when(self.settings.is_some() || self.palette.is_some(), |d| {
                 crate::webview::cover();
                 d
             })

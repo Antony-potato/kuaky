@@ -22,6 +22,7 @@ mod motion;
 mod project;
 mod pr_view;
 mod preview_view;
+mod palette;
 mod quick_open;
 mod review_view;
 mod search_view;

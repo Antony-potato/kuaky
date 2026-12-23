@@ -2202,10 +2202,6 @@ impl ProjectView {
         true
     }
 
-    pub fn open_search_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_search(window, cx);
-    }
-
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.tabs.iter().position(|t| matches!(t.kind, TabKind::Search(_))) {
             if let TabKind::Search(v) = &self.tabs[i].kind {

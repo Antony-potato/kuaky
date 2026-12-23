@@ -5,6 +5,7 @@
 //! sección. Vuelve sola cuando pide algo, acaba un turno o le escribes.
 
 use super::*;
+use crate::palette::{Entry, Group, Icon, Run};
 
 /// Sección de la barra a la que pertenece una sesión abierta.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -263,6 +264,109 @@ impl ProjectView {
             self.offer_undo(if count == 1 { "Closed".into() } else { format!("Closed {count} sessions") }, back, cx);
         }
         cx.notify();
+    }
+
+    // ── Buscador ⌘K ────────────────────────────────────────────────────
+
+    /// Lo que aporta este proyecto al buscador. `other`: su nombre, si no es el que está a la vista.
+    pub(crate) fn palette_entries(&self, other: Option<&str>, cx: &App) -> Vec<Entry> {
+        let now = Instant::now();
+        let session = |uid: &str| Run::Session { root: self.root.clone(), uid: uid.into() };
+        let mut open: Vec<(usize, jiff::Timestamp, Entry)> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let info = self.session_info(tab, now, cx)?;
+                let section = self.section_of(&info.uid, info.badge);
+                let place = other.map(String::from).or_else(|| self.branch_label(&info)).unwrap_or_default();
+                let detail = if place.is_empty() { section.label().to_string() } else { format!("{place} · {}", section.label()) };
+                let rank = Section::ALL.iter().position(|s| *s == section).unwrap_or(0);
+                let entry = Entry { group: Group::Sessions, icon: Icon::Agent(info.harness), title: info.title.to_string(), detail, run: session(&info.uid) };
+                Some((rank, self.session_last_active(tab, cx), entry))
+            })
+            .collect();
+        open.sort_by_key(|(rank, at, _)| (*rank, std::cmp::Reverse(*at)));
+        let mut out: Vec<Entry> = open.into_iter().map(|(_, _, e)| e).collect();
+        // Cerradas: una por línea, la última sesión que tuvo.
+        let live = self.trains(cx);
+        for line in &self.lines.lines {
+            if line.sessions.iter().any(|s| live.contains_key(&s.uid)) {
+                continue;
+            }
+            let Some(last) = line.sessions.iter().max_by_key(|s| s.last_active) else { continue };
+            let Some(harness) = Harness::from_key(&last.harness) else { continue };
+            let when = ago(last.last_active);
+            let detail = other.map(|o| format!("{o} · {when}")).unwrap_or(when);
+            out.push(Entry { group: Group::Closed, icon: Icon::Agent(harness), title: line.name.clone(), detail, run: session(&last.uid) });
+        }
+        if other.is_some() {
+            return out;
+        }
+        let key = |mac: &'static str, rest: &'static str| if cfg!(target_os = "macos") { mac } else { rest };
+        out.extend(self.available_harnesses(cx).into_iter().filter(|h| *h != Harness::Shell).map(|h| Entry {
+            group: Group::Actions,
+            icon: Icon::Agent(h),
+            title: format!("New {} session", h.label()),
+            detail: String::new(),
+            run: Run::NewSession(h),
+        }));
+        let shown = self.shown_session.and_then(|id| self.tabs.iter().find(|t| t.id == id));
+        if let Some(info) = shown.and_then(|t| self.session_info(t, now, cx)) {
+            if matches!(self.section_of(&info.uid, info.badge), Section::Ready) {
+                out.push(Entry::action("circle-check", "Settle this session", "", Run::SettleCurrent));
+            }
+            out.push(Entry::action("clock", "Snooze this session…", "", Run::SnoozeCurrent));
+        }
+        if shown.is_some_and(|t| matches!(t.kind, TabKind::Chat { .. })) {
+            out.push(Entry::action("search", "Find in this chat", key("⌘F", "Ctrl+F"), Run::FindInChat));
+        }
+        out.push(Entry::action("terminal", "New terminal", key("⌘T", "Ctrl+Shift+T"), Run::NewTerminal));
+        out.push(Entry::action("search", "Search in project", key("⌘⇧F", "Ctrl+Shift+F"), Run::SearchProject));
+        out.push(Entry::action("route", "Open the map", "", Run::Map));
+        out.push(Entry::action("globe", "Browser", key("⌘⇧B", "Ctrl+Shift+B"), Run::Browser));
+        out.push(Entry::action("panel-left", "Toggle sidebar", key("⌘B", "Ctrl+B"), Run::ToggleSidebar));
+        out.push(Entry::action("panel-right", "Toggle right column", key("⌘⌥B", "Ctrl+Alt+B"), Run::ToggleRight));
+        out.extend(self.visible_panels(cx).into_iter().map(|p| Entry::action(p.icon(), &format!("Show {}", p.label()), "", Run::Panel(p))));
+        out
+    }
+
+    pub(crate) fn go_to_session(&mut self, uid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_session(uid, window, cx);
+    }
+
+    pub(crate) fn run_palette(&mut self, run: Run, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.shown_session.and_then(|id| self.tabs.iter().find(|t| t.id == id));
+        let shown = shown.and_then(|t| Some((t.id, self.tab_uid(t, cx)?)));
+        match run {
+            Run::File(path) => self.open_file(path, window, cx),
+            Run::NewSession(h) => self.launch(h, window, cx),
+            Run::Panel(p) => self.show_section(p, cx),
+            Run::ToggleRight => self.toggle_right_column(cx),
+            Run::SettleCurrent => {
+                if let Some((_, uid)) = shown {
+                    self.settle(&uid, cx);
+                }
+            }
+            Run::SnoozeCurrent => {
+                if let Some((id, _)) = shown {
+                    // El menú sale en su fila: la barra y su sección tienen que verse.
+                    self.left_collapsed = false;
+                    self.sessions_archived_view = false;
+                    self.open_row_menu(id, RowMenu::Snooze, window, cx);
+                }
+            }
+            Run::FindInChat => {
+                if let Some(chat) = shown.and_then(|(_, uid)| self.chat_view_of(&uid, cx)) {
+                    chat.update(cx, |v, cx| v.open_find(window, cx));
+                }
+            }
+            Run::SearchProject => self.open_search(window, cx),
+            Run::NewTerminal => self.open_terminal(Harness::Shell, window, cx),
+            Run::Browser => self.open_browser(window, cx),
+            Run::Map => self.open_board(None, window, cx),
+            Run::ToggleSidebar => self.toggle_sidebar(cx),
+            _ => {}
+        }
     }
 
     // ── Datos de cada fila ─────────────────────────────────────────────
