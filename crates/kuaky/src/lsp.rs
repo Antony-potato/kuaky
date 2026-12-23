@@ -316,7 +316,7 @@ fn configure(client: &Arc<Client>, uri: &str, language: &str, editor: &Entity<Ed
         lsp.definition_provider = Some(provider.clone());
         lsp.show_document = Some(Rc::new(move |params: &lsp_types::ShowDocumentParams, _: &mut Window, cx: &mut App| {
             let Some(path) = uri_to_path(params.uri.as_str()) else { return false };
-            let path = path.canonicalize().unwrap_or(path);
+            let path = kuaky_git::real_path(&path);
             let start = params.selection.map(|s| s.start).unwrap_or_default();
             store
                 .update(cx, |_, cx| cx.emit(LspStoreEvent::OpenLocation { path, line: start.line, column: start.character }))

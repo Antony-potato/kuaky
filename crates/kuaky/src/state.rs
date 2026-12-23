@@ -136,7 +136,7 @@ impl Settings {
         if raw.is_empty() {
             return None;
         }
-        if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\").filter(|_| cfg!(windows))) {
             if let Some(home) = dirs::home_dir() {
                 return Some(home.join(rest));
             }
@@ -294,10 +294,21 @@ fn path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("kuaky").join("state.json"))
 }
 
+/// Hasta la 0.2.7, en Windows las carpetas se guardaban como `\\?\C:\x`. Sin esto, los
+/// proyectos de antes saldrían otra vez como nuevos, sin sus sesiones.
+fn plain_paths(json: String, windows: bool) -> String {
+    const VERBATIM: &str = r"\\\\?\\";
+    if !windows || !json.contains(VERBATIM) {
+        return json;
+    }
+    // `\\?\UNC\servidor` no tiene una forma corta que sirva igual: se queda.
+    json.replace(r"\\\\?\\UNC", "\0").replace(VERBATIM, "").replace('\0', r"\\\\?\\UNC")
+}
+
 pub fn init(cx: &mut App) {
     let state = path()
         .and_then(|p| match std::fs::read_to_string(&p) {
-            Ok(s) => match serde_json::from_str(&s) {
+            Ok(s) => match serde_json::from_str(&plain_paths(s, cfg!(windows))) {
                 Ok(state) => Some(state),
                 Err(err) => {
                     tracing::warn!(path = %p.display(), %err, "failed to parse state.json; starting with default state");
@@ -337,6 +348,17 @@ pub fn touch_recent(state: &mut State, project: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_saved_by_older_windows_versions_are_found() {
+        let mut old = State { open: vec![r"\\?\C:\p\app".into(), r"\\?\UNC\nas\app".into()], ..Default::default() };
+        old.projects.insert(r"\\?\C:\p\app".into(), ProjectState::default());
+        let json = serde_json::to_string_pretty(&old).unwrap();
+        let now: State = serde_json::from_str(&plain_paths(json.clone(), true)).unwrap();
+        assert_eq!(now.open, [r"C:\p\app", r"\\?\UNC\nas\app"]);
+        assert!(now.projects.contains_key(r"C:\p\app"));
+        assert_eq!(plain_paths(json.clone(), false), json);
+    }
 
     #[test]
     fn concurrent_flushes_preserve_latest_valid_state() {

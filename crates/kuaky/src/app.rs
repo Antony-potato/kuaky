@@ -397,7 +397,7 @@ impl KuakyApp {
     }
 
     fn open_project(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let path = path.canonicalize().unwrap_or(path);
+        let path = kuaky_git::real_path(&path);
         if let Some(i) = self.index_of(&path, cx) {
             self.activate(Some(i), window, cx);
             return;

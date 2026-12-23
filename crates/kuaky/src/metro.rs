@@ -166,6 +166,7 @@ fn meaningful_title(title: &str, harness: Harness) -> Option<String> {
         || harness.command().is_some_and(|c| lower == c)
         || lower == harness.label().to_lowercase()
         || t.starts_with('/')
+        || kuaky_acp::absolute_path(t).is_some()
         || t.starts_with('~')
     {
         return None;

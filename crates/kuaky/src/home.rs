@@ -1149,9 +1149,11 @@ fn repo_root(path: &std::path::Path) -> std::path::PathBuf {
 
 /// `/Users/x/proyectos` → `~/proyectos`.
 pub fn tilde(path: &std::path::Path) -> String {
+    // En Windows se juntan rutas con `\` y archivos de git con `/`: que se vean iguales.
+    let path: &std::path::Path = &path.components().collect::<PathBuf>();
     if let Some(home) = dirs::home_dir() {
         if let Ok(rest) = path.strip_prefix(&home) {
-            return format!("~/{}", rest.display());
+            return format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display());
         }
     }
     path.display().to_string()

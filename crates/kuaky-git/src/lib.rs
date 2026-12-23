@@ -10,7 +10,7 @@ pub mod watch;
 
 pub use actions::{Workflow, WorkflowInput, WorkflowRun};
 pub use conflicts::{ConflictBlock, ConflictChoice, ConflictFile};
-pub use env::{agent_version, command, find_agent, find_program, login_path, own_agents_dir, shell_command};
+pub use env::{agent_version, command, find_agent, find_program, login_path, own_agents_dir, real_path, shell_command, shell_quote};
 pub use graph::{GraphCommit, GraphRow, LaneEdge, RefBadge, RefKind};
 pub use parse::{Branch, Change, ChangeKind, Commit, PrDetail, PullRequest, Worktree};
 
@@ -57,7 +57,7 @@ impl Repo {
     /// Abre el repositorio que contiene `path`, si existe.
     pub fn discover(path: &Path) -> Option<Repo> {
         let out = git_in(path, &["rev-parse", "--show-toplevel"]).ok()?;
-        let root = PathBuf::from(out.trim());
+        let root = real_path(Path::new(out.trim()));
         root.is_dir().then_some(Repo { root })
     }
 
@@ -231,7 +231,10 @@ impl Repo {
     /// Worktrees del repositorio (el principal incluido).
     pub fn worktrees(&self) -> anyhow::Result<Vec<Worktree>> {
         let out = self.git(&["worktree", "list", "--porcelain"])?;
-        Ok(parse::worktrees(&out))
+        let mut trees = parse::worktrees(&out);
+        // En Windows git escribe `C:/x`: que sea igual a la carpeta del proyecto.
+        trees.iter_mut().for_each(|w| w.path = real_path(&w.path));
+        Ok(trees)
     }
 
     /// Lo que un worktree tiene respecto a `base`: commits de su rama más

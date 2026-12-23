@@ -4310,6 +4310,7 @@ name = "kuaky-git"
 version = "0.2.7"
 dependencies = [
  "anyhow",
+ "dunce",
  "serde",
  "serde_json",
  "yaml-rust2",

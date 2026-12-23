@@ -32,7 +32,7 @@ impl ProjectView {
 
     /// Rama de una carpeta de trabajo (worktree o la carpeta principal).
     pub(super) fn branch_of(&self, cwd: &Path) -> Option<String> {
-        let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let canon = kuaky_git::real_path;
         let cwd = canon(cwd);
         if let Some(wt) = self.git.worktrees.iter().filter(|w| !w.main).find(|w| canon(&w.path) == cwd) {
             return wt.branch.clone();

@@ -24,7 +24,7 @@ pub(super) struct Hint {
 /// Carpeta entre comillas de "Created worktree at “/ruta/x” on branch…".
 fn quoted_path(text: &str) -> Option<PathBuf> {
     let quote = |c: char| matches!(c, '"' | '“' | '”' | '`' | '\'');
-    text.split(quote).find(|part| part.starts_with('/') && !part.contains('\n')).map(PathBuf::from)
+    text.split(quote).filter(|part| !part.contains('\n')).find_map(kuaky_acp::absolute_path).map(PathBuf::from)
 }
 
 /// Lo que dice una herramienta sobre la carpeta de trabajo, de menos a más reciente.
@@ -52,7 +52,7 @@ fn hints_of(call: &ToolCall, home: &Path) -> Vec<Hint> {
     if let Some(path) = entered.or_else(|| call.folder.as_ref().map(PathBuf::from)) {
         if path.is_absolute() {
             out.push(moved(path));
-        } else if path.to_string_lossy().contains("worktrees/") {
+        } else if kuaky_acp::is_worktree_path(&path.to_string_lossy()) {
             // Otras rutas relativas no dicen desde dónde.
             out.push(moved(home.join(path)));
         }
@@ -84,7 +84,7 @@ impl ChatView {
         let Some(call) = call else { return };
         for mut hint in hints_of(call, &self.launch.cwd) {
             // `git worktree list` da rutas reales (en macOS `/tmp` es `/private/tmp`).
-            hint.path = hint.path.canonicalize().unwrap_or(hint.path);
+            hint.path = kuaky_git::real_path(&hint.path);
             self.place_hints.retain(|h| *h != hint);
             self.place_hints.push(hint);
         }
@@ -255,22 +255,29 @@ mod tests {
 
     const HOME: &str = "/p/app";
 
+    /// Las rutas de estas pruebas, absolutas también en Windows.
+    fn at(path: &str) -> String {
+        if cfg!(windows) && path.starts_with('/') { format!("C:{path}") } else { path.into() }
+    }
+
     fn trees() -> Vec<Worktree> {
-        let tree = |path: &str, main| Worktree { path: path.into(), branch: Some(path.rsplit('/').next().unwrap().into()), main };
+        let tree = |path: &str, main| Worktree { path: at(path).into(), branch: Some(path.rsplit('/').next().unwrap().into()), main };
         vec![tree(HOME, true), tree("/p/app/.claude/worktrees/fix", false), tree("/k/other", false)]
     }
 
     fn place(calls: &[ToolCall], home: &str) -> String {
-        let hints: Vec<Hint> = calls.iter().flat_map(|c| hints_of(c, Path::new(home))).collect();
-        resolve(&hints, &trees(), Path::new(home)).to_string_lossy().into_owned()
+        let home = at(home);
+        let hints: Vec<Hint> = calls.iter().flat_map(|c| hints_of(c, Path::new(&home))).collect();
+        let place = resolve(&hints, &trees(), Path::new(&home)).to_string_lossy().into_owned();
+        if cfg!(windows) { place.trim_start_matches("C:").replace('\\', "/") } else { place }
     }
 
     fn run(folder: &str) -> ToolCall {
-        ToolCall { kind: Some("execute".into()), folder: Some(folder.into()), ..Default::default() }
+        ToolCall { kind: Some("execute".into()), folder: Some(at(folder)), ..Default::default() }
     }
 
     fn edit(path: &str) -> ToolCall {
-        ToolCall { kind: Some("edit".into()), locations: vec![Location { path: path.into(), line: None }], ..Default::default() }
+        ToolCall { kind: Some("edit".into()), locations: vec![Location { path: at(path), line: None }], ..Default::default() }
     }
 
     #[test]
@@ -282,7 +289,7 @@ mod tests {
         assert_eq!(place(&[edit("/p/app/.claude/worktrees/fix/src/a.rs")], HOME), FIX);
         let enter = ToolCall {
             tool_name: Some("EnterWorktree".into()),
-            text: Some("Created worktree at “/p/app/.claude/worktrees/fix” on branch “fix”. The session is now…".into()),
+            text: Some(format!("Created worktree at “{}” on branch “fix”. The session is now…", at(FIX))),
             ..Default::default()
         };
         assert_eq!(place(&[enter.clone()], HOME), FIX);

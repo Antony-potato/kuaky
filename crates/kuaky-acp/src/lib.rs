@@ -705,8 +705,28 @@ pub fn parse_update(update: &Value) -> Option<Event> {
     }
 }
 
+/// `text` como ruta de esta computadora, si es absoluta.
+pub fn absolute_path(text: &str) -> Option<String> {
+    absolute_on(text, cfg!(windows))
+}
+
+/// En Windows, Claude Code corre los comandos con Git Bash, que escribe `/c/x` por `C:\x`.
+fn absolute_on(text: &str, windows: bool) -> Option<String> {
+    match text.as_bytes() {
+        [b'/', ..] if !windows => Some(text.to_string()),
+        [drive, b':', b'/' | b'\\', ..] if windows && drive.is_ascii_alphabetic() => Some(text.to_string()),
+        [b'/', drive, b'/', ..] if windows && drive.is_ascii_alphabetic() => Some(format!("{}:{}", drive.to_ascii_uppercase() as char, &text[2..])),
+        _ => None,
+    }
+}
+
+/// Una copia de trabajo nombrada desde la carpeta del proyecto (`.claude/worktrees/x`).
+pub fn is_worktree_path(text: &str) -> bool {
+    text.contains("worktrees/") || text.contains("worktrees\\")
+}
+
 /// Última carpeta a la que se mueve un comando: `cd X && …` o `git -C X …`.
-fn command_folder(command: &str) -> Option<String> {
+fn command_folder(command: &str, windows: bool) -> Option<String> {
     command.split([';', '&', '|', '\n', '(']).rev().find_map(|part| {
         let part = part.trim_start();
         let rest = part.strip_prefix("cd ").or_else(|| part.strip_prefix("git -C "))?.trim_start();
@@ -714,12 +734,12 @@ fn command_folder(command: &str) -> Option<String> {
             quote @ ('"' | '\'') => rest[1..].split(quote).next()?,
             _ => rest.split_whitespace().next()?,
         };
-        (path.starts_with('/') || path.contains("worktrees/")).then(|| path.to_string())
+        absolute_on(path, windows).or_else(|| is_worktree_path(path).then(|| path.to_string()))
     })
 }
 
 /// Carpeta de trabajo de una herramienta. Cada agente la nombra a su modo.
-fn input_folder(input: &Value, tool: Option<&str>) -> Option<String> {
+fn input_folder(input: &Value, tool: Option<&str>, windows: bool) -> Option<String> {
     let text = |keys: &[&str]| keys.iter().find_map(|k| input.get(k)?.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
     if tool == Some("EnterWorktree") {
         return text(&["path"]).or_else(|| text(&["name"]).map(|name| format!(".claude/worktrees/{name}")));
@@ -728,7 +748,7 @@ fn input_folder(input: &Value, tool: Option<&str>) -> Option<String> {
         // Codex: `["bash", "-lc", "cd x && …"]`.
         input.get("command")?.as_array()?.last()?.as_str().map(str::to_string)
     });
-    command.as_deref().and_then(command_folder).or_else(|| text(&["cwd", "Cwd", "workdir", "working_directory"]))
+    command.as_deref().and_then(|c| command_folder(c, windows)).or_else(|| text(&["cwd", "Cwd", "workdir", "working_directory"]))
 }
 
 fn parse_tool_call(v: &Value) -> ToolCall {
@@ -764,7 +784,7 @@ fn parse_tool_call(v: &Value) -> ToolCall {
     call.output = data("terminal_output");
     call.output_delta = data("terminal_output_delta").filter(|d| !d.is_empty());
     call.exit_code = v.pointer("/_meta/terminal_exit/exit_code").and_then(Value::as_i64);
-    call.folder = v.get("rawInput").and_then(|input| input_folder(input, call.tool_name.as_deref()));
+    call.folder = v.get("rawInput").and_then(|input| input_folder(input, call.tool_name.as_deref(), cfg!(windows)));
     if let Some(items) = v.get("content").and_then(Value::as_array) {
         let mut texts = Vec::new();
         for item in items {
@@ -968,7 +988,7 @@ mod unit {
 
     #[test]
     fn finds_the_folder_a_tool_works_in() {
-        let folder = |tool: Option<&str>, input: Value| input_folder(&input, tool);
+        let folder = |tool: Option<&str>, input: Value| input_folder(&input, tool, false);
         let bash = |command: &str| folder(None, json!({ "command": command }));
         assert_eq!(bash("cd /p/app && git status").as_deref(), Some("/p/app"));
         assert_eq!(bash("cd /p/app && git worktree add -b x .claude/worktrees/x && cd .claude/worktrees/x && ls").as_deref(), Some(".claude/worktrees/x"));
@@ -981,6 +1001,13 @@ mod unit {
         assert_eq!(folder(None, json!({ "CommandLine": "ls", "Cwd": "/p/e" })).as_deref(), Some("/p/e"));
         assert_eq!(folder(Some("EnterWorktree"), json!({ "name": "fix" })).as_deref(), Some(".claude/worktrees/fix"));
         assert_eq!(folder(None, json!({ "file_path": "/p/a.rs" })), None);
+
+        let windows = |command: &str| input_folder(&json!({ "command": command }), None, true);
+        assert_eq!(windows(r#"cd "C:\p\my app" && ls"#).as_deref(), Some(r"C:\p\my app"));
+        assert_eq!(windows("git -C C:/p/b log").as_deref(), Some("C:/p/b"));
+        assert_eq!(windows("cd /c/p/app && git status").as_deref(), Some("C:/p/app"));
+        assert_eq!(windows(r"cd .claude\worktrees\x; ls").as_deref(), Some(r".claude\worktrees\x"));
+        assert_eq!(windows("cd /tmp && ls"), None);
     }
 
     #[test]

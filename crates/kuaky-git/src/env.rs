@@ -139,12 +139,24 @@ fn home_dir() -> PathBuf {
 pub fn shell_command(path: &std::path::Path) -> String {
     let s = path.to_string_lossy();
     if cfg!(windows) {
-        format!("& '{}'", s.replace('\'', "''"))
+        format!("& {}", shell_quote(&s))
     } else if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c)) {
         s.into_owned()
     } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
+        shell_quote(&s)
     }
+}
+
+/// `text` entre comillas, como un solo argumento del shell (PowerShell en Windows).
+pub fn shell_quote(text: &str) -> String {
+    let quote = if cfg!(windows) { "''" } else { "'\\''" };
+    format!("'{}'", text.replace('\'', quote))
+}
+
+/// La ruta real de `path` (sin enlaces ni `..`), o la misma si no existe. En Windows, sin el
+/// `\\?\` que agrega `canonicalize`: ni git ni `cmd` (los agentes de npm) aceptan esa forma.
+pub fn real_path(path: &std::path::Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `Command` con el PATH de login y sin abrir consola en Windows.
@@ -164,8 +176,16 @@ pub fn command(program: &str) -> Command {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_version, newest_in};
+    use super::{agent_version, newest_in, real_path};
     use std::path::Path;
+
+    #[test]
+    fn real_paths_are_usable_by_other_programs() {
+        let dir = real_path(&std::env::temp_dir());
+        assert!(dir.is_dir() && dir.is_absolute());
+        assert!(!dir.to_string_lossy().starts_with(r"\\?\"), "{}", dir.display());
+        assert_eq!(real_path(Path::new("/no/such/kuaky")), Path::new("/no/such/kuaky"));
+    }
 
     #[test]
     fn picks_the_highest_agent_version() {
