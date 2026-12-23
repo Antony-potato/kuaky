@@ -33,6 +33,7 @@ pub fn init(cx: &mut App) {
     cx.on_app_quit(|_| {
         QUITTING.store(true, std::sync::atomic::Ordering::Relaxed);
         crate::chat_view::flush_threads();
+        crate::lines::flush();
         // Si no, los agentes seguirían trabajando sin que nadie los vea.
         kuaky_acp::close_all();
         async {}

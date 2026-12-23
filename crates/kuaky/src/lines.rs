@@ -12,7 +12,9 @@
 use crate::agent_tasks::{AgentTask, TaskStatus};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
@@ -209,9 +211,51 @@ pub struct LineStore {
 
 const MAX_STATIONS: usize = 60;
 
+/// Lo último que falta escribir de cada archivo. El de un proyecto con cientos de líneas
+/// pesa más de 1 MB: escribirlo desde la ventana la congelaba al terminar cada turno.
+static PENDING: Mutex<BTreeMap<PathBuf, Vec<Line>>> = Mutex::new(BTreeMap::new());
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// Despierta al hilo que escribe. Cabe un solo aviso: lo que llegue mientras tanto ya
+/// está en `PENDING` cuando lo atienda.
+static WAKE: LazyLock<flume::Sender<()>> = LazyLock::new(|| {
+    let (tx, rx) = flume::bounded(1);
+    let writer = std::thread::Builder::new().name("lines-save".into()).spawn(move || rx.iter().for_each(|()| flush()));
+    if let Err(err) = writer {
+        tracing::warn!(%err, "sin hilo para guardar las líneas: se escriben al momento");
+    }
+    tx
+});
+
+/// Escribe lo pendiente (también al salir de kuaky y antes de leer).
+pub fn flush() {
+    let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).pop_first();
+        let Some((path, lines)) = next else { return };
+        if let Err(err) = write(&path, lines) {
+            tracing::warn!(%err, path = %path.display(), "no se pudieron guardar las líneas");
+        }
+    }
+}
+
+fn write(path: &Path, lines: Vec<Line>) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(&Saved { lines })?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
 impl LineStore {
     pub fn load(root: &Path) -> LineStore {
-        let path = store_path(root);
+        Self::load_from(store_path(root))
+    }
+
+    fn load_from(path: Option<PathBuf>) -> LineStore {
+        flush();
         let lines = path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -226,15 +270,13 @@ impl LineStore {
         LineStore { path: None, lines: Vec::new() }
     }
 
+    /// Aquí solo se copia; convertir a JSON y escribir va en otro hilo.
     pub fn save(&self) {
         let Some(path) = &self.path else { return };
-        let Ok(json) = serde_json::to_string_pretty(&Saved { lines: self.lines.clone() }) else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone(), self.lines.clone());
+        // Lleno: ya hay un aviso sin atender. Sin hilo que escuche, se escribe aquí.
+        if let Err(flume::TrySendError::Disconnected(())) = WAKE.try_send(()) {
+            flush();
         }
     }
 
@@ -749,6 +791,20 @@ mod tests {
             chat: false,
             opened_by: None,
         }
+    }
+
+    #[test]
+    fn what_was_just_saved_is_what_loads() {
+        let dir = std::env::temp_dir().join(format!("kuaky-lines-{}", std::process::id()));
+        let mut store = LineStore { path: Some(dir.join("app.json")), lines: Vec::new() };
+        // Muchos guardados seguidos: queda el último, sin esperar a que se escriban todos.
+        for i in 0..50 {
+            store.create(&format!("Objetivo {i}"), LineKind::Task, None, true);
+        }
+        let back = LineStore::load_from(store.path.clone());
+        assert_eq!(back.lines.len(), 50);
+        assert_eq!(back.lines, store.lines);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
