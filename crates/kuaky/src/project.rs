@@ -59,6 +59,8 @@ mod session_tree;
 mod right_panel;
 #[path = "doc_pane.rs"]
 mod doc_pane;
+#[path = "mascot.rs"]
+pub(crate) mod mascot;
 pub use compare::Comparison;
 pub(crate) use prs::pr_numbers_in;
 pub use metro::LiveSummary;
@@ -446,6 +448,7 @@ pub struct ProjectView {
     actions: Entity<crate::actions_panel::ActionsPanel>,
     /// Columna derecha: secciones apiladas.
     right: right_panel::RightColumn,
+    mascot: mascot::Mascot,
     /// Embedded terminals in the bottom-right zone.
     right_terminals: Vec<RightTerminal>,
     active_right_terminal: Option<usize>,
@@ -697,6 +700,7 @@ impl ProjectView {
             doc_hidden: false,
             docs_menu: false,
             column_beside_doc: false,
+            mascot: Default::default(),
             center_split: cx.new(|_| ResizableState::default()),
             left_collapsed: state::get(cx).left_collapsed || (cfg!(feature = "screenshot") && std::env::var("KUAKY_DEMO_COLLAPSED").is_ok()),
             rail_hovered: false,
@@ -2134,6 +2138,7 @@ impl ProjectView {
                         this.unseen_done.insert(uid.clone());
                     }
                     this.unshelve(&uid, cx);
+                    this.mascot_celebrates(&uid, cx);
                     this.lines.on_turn_done(&uid);
                     this.relay_turn_done(&uid, cx);
                     this.report_turn(&uid, None, cx);

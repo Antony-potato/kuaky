@@ -1913,6 +1913,47 @@ impl ChatView {
         }
     }
 
+    /// Para el pato: qué hace el agente y con qué archivo (`None` si está quieto).
+    pub(crate) fn mood(&self) -> Option<(crate::project::mascot::Mood, String)> {
+        use crate::project::mascot::Mood;
+        if self.is_waiting_permission() {
+            return Some((Mood::Ask, "Needs your OK".into()));
+        }
+        if let ChatStatus::Error(_) = self.status {
+            return Some((Mood::Ask, "Stopped with an error".into()));
+        }
+        if self.status != ChatStatus::Running {
+            return None;
+        }
+        let helpers = self.subagents().iter().filter(|s| s.running()).count();
+        if helpers > 0 {
+            return Some((Mood::Team(helpers), format!("{helpers} agent{} working", if helpers == 1 { "" } else { "s" })));
+        }
+        let turn = self.turns.last()?;
+        let doing = Self::doing(turn);
+        let file = match turn.items.last() {
+            Some(Item::Tool(c)) => c.locations.first().and_then(|l| Some(std::path::Path::new(&l.path).file_name()?.to_string_lossy().into_owned())),
+            _ => None,
+        };
+        let mood = match doing {
+            "Editing" | "Writing" => Mood::Write,
+            "Reading" | "Searching" | "Fetching" => Mood::Read,
+            "Running a command" => Mood::Run,
+            _ => Mood::Think,
+        };
+        let text = match file {
+            Some(name) if matches!(doing, "Editing" | "Reading") => format!("{doing} {name}"),
+            _ => doing.to_string(),
+        };
+        Some((mood, text))
+    }
+
+    /// Baja a lo último de la conversación (donde está lo que te pide).
+    pub(crate) fn show_latest(&mut self, cx: &mut Context<Self>) {
+        self.stick_to_bottom();
+        cx.notify();
+    }
+
     /// Para la lista de sesiones: lo que te pide o el paso en el que va (`None` si está quieta).
     pub fn activity(&self) -> Option<String> {
         let asked = self.turns.iter().rev().flat_map(|t| t.items.iter().rev()).find_map(|i| match i {

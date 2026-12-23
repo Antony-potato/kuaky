@@ -369,7 +369,38 @@ impl SettingsView {
             )
     }
 
-    /// Cuántas sesiones puede abrir un agente con las herramientas de kuaky.
+    fn mascot_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = !state::get(cx).settings.hide_mascot;
+        v_flex()
+            .gap_2()
+            .child(div().text_xs().text_color(style::muted()).child("MASCOT"))
+            .child(
+                h_flex()
+                    .id("mascot-toggle")
+                    .p_3()
+                    .gap_3()
+                    .items_center()
+                    .rounded_lg()
+                    .bg(style::bg())
+                    .border_1()
+                    .border_color(style::border())
+                    .cursor_pointer()
+                    .hover(|d| d.bg(style::panel_hover()))
+                    .child(switch(on))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().child("Show the duck"))
+                            .child(div().text_xs().text_color(style::faint()).whitespace_normal().child("Acts out what the agent in the open chat is doing, below the right panel.")),
+                    )
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        state::update(cx, |s| s.settings.hide_mascot = on);
+                        cx.notify();
+                    })),
+            )
+    }
+
     /// Qué hace un chat cuando se acaba el límite del plan.
     fn auto_continue_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let on = !state::get(cx).settings.no_auto_continue;
@@ -766,7 +797,7 @@ impl Render for SettingsView {
                             ))
                             .when(self.section == Section::Agents, |d| d.child(self.auto_continue_card(cx)).child(self.session_limit_card(cx)))
                             .when(self.section == Section::Appearance, |d| d.child(self.appearance_section(cx)))
-                            .when(self.section == Section::Panel, |d| d.child(self.panels_section(cx)))
+                            .when(self.section == Section::Panel, |d| d.child(self.panels_section(cx)).child(self.mascot_card(cx)))
                             .when(self.section == Section::Pulls, |d| d.child(self.merge_section(cx)))
                             .when(self.section == Section::Worktrees, |d| d.child(
                                 v_flex()

@@ -1,7 +1,7 @@
 //! Animaciones de la interfaz.
 //!
 //! Reglas (docs/diseno/temas.md §5): entradas con curva out-expo, sin
-//! desplazamientos, nada rebota y nada
+//! desplazamientos, nada rebota (salvo el pato, `mascot.rs`) y nada
 //! pulsa en bucle salvo el progreso de un agente trabajando, que va a velocidad
 //! constante. `with_animation` ya respeta "Reducir movimiento" del sistema:
 //! con esa opción activa todo se pinta en su estado final.

@@ -8,6 +8,7 @@
 //! Plegada queda en una tira de íconos y el chat usa ese ancho: un clic en un ícono
 //! la abre en esa sección, y la fila de la carpeta la vuelve a plegar.
 
+use super::mascot::Size;
 use super::*;
 use gpui_kit::base::ResizeHandleRenderer;
 use std::rc::Rc;
@@ -251,7 +252,7 @@ impl ProjectView {
         }
     }
 
-    fn shown_chat(&self) -> Option<&Entity<ChatView>> {
+    pub(super) fn shown_chat(&self) -> Option<&Entity<ChatView>> {
         match &self.tabs.iter().find(|t| Some(t.id) == self.shown_session)?.kind {
             TabKind::Chat { view, .. } => Some(view),
             _ => None,
@@ -298,7 +299,7 @@ impl ProjectView {
             .bg(style::panel())
             .shadow_md()
             .children(rows);
-        v_flex().size_full().p_2().bg(style::bg()).child(card)
+        v_flex().size_full().p_2().bg(style::bg()).child(card).children(self.mascot(Size::Full, cx))
     }
 
     /// Plegada: los íconos de las mismas filas. Su nombre y su dato salen al pasar el
@@ -334,7 +335,7 @@ impl ProjectView {
             .bg(style::panel())
             .shadow_md()
             .children(items);
-        v_flex().flex_none().h_full().p_2().bg(style::bg()).child(strip)
+        v_flex().flex_none().h_full().p_2().bg(style::bg()).child(strip).children(self.mascot(Size::Small, cx))
     }
 
     /// Un ícono de la tira.

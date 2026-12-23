@@ -77,6 +77,9 @@ pub struct Settings {
     /// Agente que se eligió para el organizador (clave del agente).
     #[serde(default)]
     pub organizer_agent: String,
+    /// Sin el pato debajo de la columna derecha.
+    #[serde(default)]
+    pub hide_mascot: bool,
     /// No seguir solo cuando se renueva el límite del plan.
     #[serde(default)]
     pub no_auto_continue: bool,
