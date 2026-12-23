@@ -1,13 +1,15 @@
 //! Conversación completa contra un agente ACP falso (sin red ni tokens).
-#![cfg(unix)]
 
 use kuaky_acp::{Client, Event, McpServer};
 use std::{path::PathBuf, time::Duration};
 
+/// En Windows se llama `python`; `python3` suele ser el acceso directo a la tienda.
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 #[test]
 fn full_turn_with_permission_and_diff() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_agent.py");
-    let client = Client::spawn(&PathBuf::from("python3"), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
+    let client = Client::spawn(&PathBuf::from(PYTHON), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
     assert_eq!(client.agent_name.as_deref(), Some("Mock Agent"));
     let session = client.new_session(&std::env::temp_dir()).unwrap();
     assert_eq!(session, "s1");
@@ -52,7 +54,7 @@ fn full_turn_with_permission_and_diff() {
 #[test]
 fn load_session_replays_and_config_changes() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_agent.py");
-    let client = Client::spawn(&PathBuf::from("python3"), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
+    let client = Client::spawn(&PathBuf::from(PYTHON), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
     assert!(client.capabilities.load_session);
     assert!(client.capabilities.image);
     let info = client.new_session_info(&std::env::temp_dir()).unwrap();
@@ -76,7 +78,7 @@ fn load_session_replays_and_config_changes() {
 #[test]
 fn file_writes_and_commands_are_reported() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_agent.py");
-    let client = Client::spawn(&PathBuf::from("python3"), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
+    let client = Client::spawn(&PathBuf::from(PYTHON), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
     let session = client.new_session(&std::env::temp_dir()).unwrap();
     let events = client.events();
     client.prompt(&session, "hola").unwrap();
@@ -107,7 +109,7 @@ fn file_writes_and_commands_are_reported() {
 #[test]
 fn agent_death_is_reported() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_agent.py");
-    let client = Client::spawn(&PathBuf::from("python3"), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
+    let client = Client::spawn(&PathBuf::from(PYTHON), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
     let session = client.new_session(&std::env::temp_dir()).unwrap();
     assert!(!client.is_closed());
     client.prompt(&session, "die").unwrap();
@@ -127,7 +129,7 @@ fn agent_death_is_reported() {
 #[test]
 fn passes_mcp_servers_to_the_session() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_agent.py");
-    let client = Client::spawn(&PathBuf::from("python3"), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
+    let client = Client::spawn(&PathBuf::from(PYTHON), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
     client.set_mcp_servers(vec![McpServer {
         name: "echo".into(),
         command: PathBuf::from("/bin/kuaky"),
@@ -141,7 +143,7 @@ fn passes_mcp_servers_to_the_session() {
 #[test]
 fn a_missing_session_is_an_answer_not_a_timeout() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_agent.py");
-    let client = Client::spawn(&PathBuf::from("python3"), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
+    let client = Client::spawn(&PathBuf::from(PYTHON), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
     let err = client.load_session(&std::env::temp_dir(), "perdida").unwrap_err();
     assert!(err.is::<kuaky_acp::AgentError>(), "{err:#}");
 }
@@ -149,7 +151,7 @@ fn a_missing_session_is_an_answer_not_a_timeout() {
 #[test]
 fn steers_the_running_turn_and_says_when_there_is_none() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_agent.py");
-    let client = Client::spawn(&PathBuf::from("python3"), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
+    let client = Client::spawn(&PathBuf::from(PYTHON), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
     assert!(client.capabilities.steering);
     let session = client.new_session(&std::env::temp_dir()).unwrap();
     let say = |t: &str| [kuaky_acp::PromptBlock::Text(t.into())];

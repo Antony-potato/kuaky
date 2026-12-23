@@ -1,15 +1,17 @@
 //! Conversación contra un servidor LSP falso.
-#![cfg(unix)]
 
 use kuaky_lsp::{Client, Event, path_to_uri};
 use serde_json::json;
 use std::{path::PathBuf, time::Duration};
 
+/// En Windows se llama `python`; `python3` suele ser el acceso directo a la tienda.
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 #[test]
 fn initialize_open_diagnostics_hover_definition() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_server.py");
     let root = std::env::temp_dir();
-    let client = Client::spawn("mock", &PathBuf::from("python3"), &[script.to_string_lossy().into_owned()], &root, &[]).unwrap();
+    let client = Client::spawn("mock", &PathBuf::from(PYTHON), &[script.to_string_lossy().into_owned()], &root, &[]).unwrap();
     assert_eq!(client.completion_triggers(), vec![".".to_string()]);
 
     let uri = path_to_uri(&root.join("a.rs"));

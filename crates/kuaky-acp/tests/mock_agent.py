@@ -113,8 +113,8 @@ while True:
                 import subprocess
                 copy = os.path.join(os.getcwd(), ".claude/worktrees/offline-queue")
                 subprocess.run(["git", "worktree", "add", "-q", "-b", "fix/offline-queue-on-reconnect", copy], stderr=subprocess.DEVNULL)
-                update(s, {"sessionUpdate": "tool_call", "toolCallId": "w1", "title": f"cd {copy} && git status", "kind": "execute", "status": "completed",
-                           "rawInput": {"command": f"cd {copy} && git status"}})
+                update(s, {"sessionUpdate": "tool_call", "toolCallId": "w1", "title": f"cd \"{copy}\" && git status", "kind": "execute", "status": "completed",
+                           "rawInput": {"command": f"cd \"{copy}\" && git status"}})
                 update(s, {"sessionUpdate": "tool_call", "toolCallId": "w2", "title": "Edit README.md", "kind": "edit", "status": "completed",
                            "content": [{"type": "diff", "path": os.path.join(os.getcwd(), "README.md"), "oldText": "hi\n", "newText": "hi\nnotes\n"}]})
             if "[plan]" in words:
