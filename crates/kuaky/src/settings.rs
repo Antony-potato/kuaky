@@ -1,5 +1,6 @@
 //! Settings modal (⌘,): visible agents, binary paths, extra arguments, and worktrees directory.
 
+use crate::app_icon;
 use crate::icons;
 use crate::project::{Harness, SidePanel};
 use crate::state::{self, AgentConfig};
@@ -532,10 +533,40 @@ impl SettingsView {
         let choices = ThemeChoice::all(cx);
         v_flex()
             .gap_4()
+            .when(app_icon::AVAILABLE, |d| d.child(self.app_icon_picker(cx)))
             .child(self.theme_mode_picker(&saved.mode, cx))
             .child(self.theme_group(&choices, true, saved.dark_or_default(), cx))
             .child(self.theme_group(&choices, false, saved.light_or_default(), cx))
             .child(themes_folder_row(cx))
+    }
+
+    /// El ícono del Dock: el oficial o uno de los alternos.
+    fn app_icon_picker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let chosen = app_icon::chosen(cx).key;
+        v_flex()
+            .gap_2()
+            .child(div().text_xs().text_color(style::muted()).child("APP ICON"))
+            .child(h_flex().gap_1().flex_wrap().children(app_icon::ALL.iter().zip(app_icon::thumbnails()).map(|(icon, image)| {
+                let selected = icon.key == chosen;
+                v_flex()
+                    .id(SharedString::from(format!("app-icon-{}", icon.key)))
+                    .w(px(87.))
+                    .py_1p5()
+                    .gap_1()
+                    .items_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if selected { style::muted().into() } else { gpui_kit::transparent_black() })
+                    .hover(|d| d.bg(style::panel_hover()))
+                    .child(icons::logo(image.clone(), px(64.)))
+                    .child(div().text_xs().text_color(if selected { style::text() } else { style::muted() }).child(icon.label))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        app_icon::choose(icon.key, cx);
+                        cx.notify();
+                    }))
+            })))
+            .child(div().text_xs().text_color(style::faint()).child("Shown in the Dock while kuaky is open."))
     }
 
     /// System / Light / Dark.

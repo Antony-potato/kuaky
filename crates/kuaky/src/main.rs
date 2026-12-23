@@ -6,6 +6,7 @@ mod agent_history;
 mod agent_status;
 mod agent_tasks;
 mod app;
+mod app_icon;
 mod canvas_view;
 mod chat_view;
 mod claude_updates;
@@ -71,6 +72,7 @@ fn main() {
             gpui_kit::init(cx);
             state::init(cx);
             theme::init(cx);
+            app_icon::init(cx);
             app::init(cx);
             project::init(cx);
             chat_view::init(cx);

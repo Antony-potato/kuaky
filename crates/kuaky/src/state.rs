@@ -80,6 +80,9 @@ pub struct Settings {
     /// Sin el pato debajo de la columna derecha.
     #[serde(default)]
     pub hide_mascot: bool,
+    /// Ícono en el Dock (clave de `app_icon::ALL`); vacío = el oficial.
+    #[serde(default)]
+    pub app_icon: String,
     /// No seguir solo cuando se renueva el límite del plan.
     #[serde(default)]
     pub no_auto_continue: bool,
