@@ -25,7 +25,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -282,6 +282,43 @@ impl Turn {
     }
 }
 
+/// El último mensaje enviado, y lo que el agente sabía antes de él por si no llega a salir.
+struct Outgoing {
+    state: Arc<Mutex<Outbox>>,
+    briefed: Option<String>,
+    seen: Option<usize>,
+}
+
+/// Un mensaje espera su punto de restauración antes de salir hacia el agente.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Outbox {
+    Waiting,
+    Sent,
+    Cancelled,
+}
+
+impl Outbox {
+    /// Lo manda, salvo que ya lo hayas parado.
+    fn send(state: &Mutex<Outbox>, send: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state == Outbox::Cancelled {
+            return Ok(());
+        }
+        *state = Outbox::Sent;
+        send()
+    }
+
+    /// `false`: ya salió, hay que pedirle al agente que pare.
+    fn cancel(state: &Mutex<Outbox>) -> bool {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting = *state == Outbox::Waiting;
+        if waiting {
+            *state = Outbox::Cancelled;
+        }
+        waiting
+    }
+}
+
 /// Versión anterior de la conversación a partir del mensaje `at`.
 struct Branch {
     at: usize,
@@ -396,6 +433,8 @@ pub struct ChatView {
     deferred_connect: bool,
     /// Conexión vigente: los eventos de un proceso anterior se ignoran.
     conn: u64,
+    /// El último mensaje, por si lo paras antes de que salga.
+    outgoing: Option<Outgoing>,
     /// Agentes con los que se puede seguir este chat (los pone el proyecto).
     pub agents: Vec<ChatAgent>,
     /// Qué conoce cada agente del hilo. `None`: nunca se ha cambiado de agente.
@@ -517,6 +556,7 @@ impl ChatView {
             asleep: false,
             deferred_connect: lazy,
             conn: 0,
+            outgoing: None,
             agents: Vec::new(),
             thread: None,
             switching: None,
@@ -1520,31 +1560,48 @@ impl ChatView {
         blocks.extend(self.prompt_blocks(&text, &images, cx));
         let cwd = self.launch.cwd.clone();
         let checkpoint_name = format!("{}/{n}", self.uid);
-        let checkpoint = kuaky_git::Repo::discover(&cwd).and_then(|repo| repo.checkpoint(&checkpoint_name).ok());
         self.viewing = None;
         let shown_images = images.iter().map(|i| i.image.clone()).collect();
-        self.turns.push(Turn::new(Some(UserMsg { text: text.clone(), images: shown_images, n, at: jiff::Timestamp::now(), checkpoint }), self.launch.label));
+        let at = jiff::Timestamp::now();
+        self.turns.push(Turn::new(Some(UserMsg { text: text.clone(), images: shown_images, n, at, checkpoint: None }), self.launch.label));
         self.current_turn().items.extend(left_out.map(Item::Notice));
         self.last_event = Instant::now();
-        if let Err(err) = client.prompt_blocks(&session, &blocks) {
-            self.current_turn().items.push(Item::Notice(format!("Failed to send: {err:#}")));
-            if client.is_closed() {
-                // El proceso murió: reconectar y reenviar este mensaje.
-                if let Some(turn) = self.turns.pop() {
-                    if let Some(user) = turn.user {
-                        self.queue.insert(0, Queued { text: user.text, images });
-                    }
-                }
-                self.status = ChatStatus::Exited;
-                self.reconnect(cx);
-            }
-            cx.notify();
-            return;
-        }
+        let outbox = Arc::new(Mutex::new(Outbox::Waiting));
+        self.outgoing = Some(Outgoing { state: outbox.clone(), briefed: self.briefed.clone(), seen: self.context_seen() });
         if brief {
-            self.briefed = Some(session);
+            self.briefed = Some(session.clone());
         }
         self.context_sent(with_context, &text);
+        // git tarda lo que tarde el repositorio: el mensaje ya se ve y sale en cuanto el
+        // punto de restauración está listo (antes de eso el agente podría tocar archivos).
+        let conn = self.conn;
+        cx.spawn(async move |this, cx| {
+            let (checkpoint, sent) = cx
+                .background_executor()
+                .spawn(async move {
+                    let checkpoint = {
+                        // De a uno: dos chats en la misma carpeta se pelearían por el índice de git.
+                        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+                        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+                        kuaky_git::Repo::discover(&cwd).and_then(|repo| repo.checkpoint(&checkpoint_name).ok())
+                    };
+                    let sent = Outbox::send(&outbox, || client.prompt_blocks(&session, &blocks));
+                    (checkpoint, sent.map_err(|err| (err, client.is_closed())))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match sent {
+                    Ok(()) => {
+                        if let Some(user) = this.message_at(at) {
+                            user.checkpoint = checkpoint;
+                        }
+                    }
+                    Err((err, closed)) => this.not_sent(at, images, &err, closed, conn, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         self.save_thread(cx);
         cx.emit(ChatEvent::Prompt(text));
         self.status = ChatStatus::Running;
@@ -1621,7 +1678,54 @@ impl ChatView {
         }
     }
 
+    /// El mensaje que se mandó en ese momento, también si quedó en una versión anterior.
+    fn message_at(&mut self, at: jiff::Timestamp) -> Option<&mut UserMsg> {
+        let old = self.branches.iter_mut().flat_map(|b| b.turns.iter_mut());
+        self.turns.iter_mut().chain(old).filter_map(|t| t.user.as_mut()).find(|u| u.at == at)
+    }
+
+    /// El agente no recibió el mensaje: si su proceso murió, vuelve a la cola y sale al reconectar.
+    fn not_sent(&mut self, at: jiff::Timestamp, images: Vec<Attachment>, err: &anyhow::Error, closed: bool, conn: u64, cx: &mut Context<Self>) {
+        let same_agent = self.conn == conn && self.switching.is_none();
+        if same_agent {
+            self.forget_outgoing();
+        }
+        if !closed {
+            if self.status == ChatStatus::Running {
+                self.status = ChatStatus::Ready;
+            }
+            self.current_turn().items.push(Item::Notice(format!("Failed to send: {err:#}")));
+            cx.emit(ChatEvent::Status);
+            return;
+        }
+        let Some(pos) = self.turns.iter().position(|t| t.user.as_ref().is_some_and(|u| u.at == at)) else { return };
+        if let Some(user) = self.turns.remove(pos).user {
+            self.queue.insert(0, Queued { text: user.text, images });
+        }
+        if same_agent {
+            self.status = ChatStatus::Exited;
+            self.reconnect(cx);
+        } else if self.status == ChatStatus::Ready {
+            self.run_next(cx);
+        }
+    }
+
+    /// El último mensaje no salió: el agente sigue sabiendo lo mismo que antes.
+    fn forget_outgoing(&mut self) {
+        if let Some(outgoing) = self.outgoing.take() {
+            self.briefed = outgoing.briefed;
+            self.context_unsent(outgoing.seen);
+        }
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.status == ChatStatus::Running && self.outgoing.as_ref().is_some_and(|o| Outbox::cancel(&o.state)) {
+            // El agente no lo recibió, así que tampoco va a avisar que terminó.
+            self.forget_outgoing();
+            self.on_event(Event::TurnEnded("cancelled".into()), cx);
+            cx.notify();
+            return;
+        }
         if let (Some(client), Some(session)) = (&self.client, &self.session) {
             let _ = client.cancel(session);
         }
@@ -3666,7 +3770,20 @@ pub fn unified_patch(d: &FileDiff) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileDiff, count_changes, mentions, rank_files, text_only, trailing_mention, unified_patch};
+    use super::{FileDiff, Outbox, count_changes, mentions, rank_files, text_only, trailing_mention, unified_patch};
+    use std::sync::Mutex;
+
+    #[test]
+    fn a_message_stopped_in_time_never_leaves() {
+        let state = Mutex::new(Outbox::Waiting);
+        assert!(Outbox::cancel(&state));
+        Outbox::send(&state, || panic!("ya se había parado")).unwrap();
+        // Ya salió: parar es cosa del agente.
+        let state = Mutex::new(Outbox::Waiting);
+        let mut sent = 0;
+        Outbox::send(&state, || Ok(sent += 1)).unwrap();
+        assert!(sent == 1 && !Outbox::cancel(&state));
+    }
 
     #[test]
     fn builds_patch_parsed_by_diff_view() {

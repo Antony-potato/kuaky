@@ -420,6 +420,20 @@ impl ChatView {
         }
     }
 
+    /// Hasta qué turno conoce el hilo el agente actual.
+    pub(super) fn context_seen(&self) -> Option<usize> {
+        self.thread.as_ref()?.get(self.key()).map(|known| known.seen)
+    }
+
+    /// El mensaje no llegó a salir: el agente sigue sabiendo lo mismo que antes.
+    pub(super) fn context_unsent(&mut self, seen: Option<usize>) {
+        let key = self.key();
+        self.context_undo = None;
+        if let (Some(seen), Some(known)) = (seen, self.thread.as_mut().and_then(|t| t.get_mut(key))) {
+            known.seen = seen;
+        }
+    }
+
     /// Se editó un mensaje: la conversación sigue desde el turno `pos` en una
     /// sesión nueva. Quien ya vio lo que se descartó también empezará de nuevo.
     /// Devuelve si el contexto lo lleva el hilo.
