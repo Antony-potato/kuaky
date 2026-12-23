@@ -33,6 +33,9 @@ pub struct State {
     /// Columna derecha oculta.
     #[serde(default)]
     pub right_hidden: bool,
+    /// Columna derecha plegada a una tira de íconos (`None` = todavía no se ha elegido).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_folded: Option<bool>,
     #[serde(default)]
     pub settings: Settings,
     /// Project open when kuaky was closed; reopened on launch (`None` = Home).

@@ -95,6 +95,7 @@ mod tests {
             "bell",
             "check",
             "chevron-down",
+            "chevrons-right",
             "circle-check",
             "clock",
             "columns-3",

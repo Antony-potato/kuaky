@@ -12,7 +12,7 @@
 
 use crate::style;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -21,6 +21,7 @@ use kuaky_acp::{Client, ConfigOption, Event, FileDiff, PermissionRequest, PlanEn
 use kuaky_usage::{Agent, AgentLimits, RateWindow};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
@@ -361,6 +362,13 @@ pub struct ChatView {
     meter_closed: Option<(chat_usage::Meter, Instant)>,
     /// Último evento del agente (para "no output for 40s").
     last_event: Instant,
+    /// Lo que ya entró con su fundido en el turno en curso, y cuándo.
+    arrived: RefCell<HashMap<String, Instant>>,
+    /// El texto ya procesado de cada respuesta (turno, posición). Si lo guardara la ventana se
+    /// perdería al salir del chat, y al volver una respuesta larga saldría vacía un cuadro.
+    texts: RefCell<HashMap<(usize, usize), (SharedString, Entity<TextViewState>)>>,
+    /// Se acaba de volver a este chat: lo que ya tenía no entra otra vez.
+    returning: Cell<bool>,
     detail: Detail,
     expanded: HashSet<(usize, usize)>,
     editing: Option<usize>,
@@ -488,6 +496,9 @@ impl ChatView {
             meter_open: None,
             meter_closed: None,
             last_event: Instant::now(),
+            arrived: RefCell::default(),
+            returning: Cell::new(true),
+            texts: RefCell::default(),
             detail: Detail::Normal,
             expanded: HashSet::new(),
             editing: None,
@@ -907,6 +918,7 @@ impl ChatView {
 
     /// Al activar esta pestaña: conecta si estaba en carga perezosa, enfoca la entrada y baja al final.
     pub fn on_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.returning.set(true);
         self.input.update(cx, |s, cx| s.focus(window, cx));
         self.ensure_connected(cx);
         if self.stick_bottom {
@@ -1836,7 +1848,7 @@ impl ChatView {
             }
             let ids = std::mem::take(group);
             let el = this.tool_group(ti, turn, &ids, live && last, cx);
-            col.child(Self::arrive(last, format!("arrive-{ti}-g{}", ids[0]), el))
+            col.child(this.arrive(last, format!("arrive-{ti}-g{}", ids[0]), el))
         };
         // Pasos de subagentes: van dentro de la tarjeta de su subagente.
         let tool_ids: HashSet<&str> = turn.items.iter().filter_map(|i| match i {
@@ -1857,7 +1869,7 @@ impl ChatView {
             }
             col = flush(col, &mut group, self, cx);
             let el = self.render_item(ti, ii, item, live, cx);
-            col = col.child(Self::arrive(last, format!("arrive-{ti}-{ii}"), el));
+            col = col.child(self.arrive(last, format!("arrive-{ti}-{ii}"), el));
         }
         col = flush(col, &mut group, self, cx);
         if last && self.status == ChatStatus::Running {
@@ -1870,10 +1882,17 @@ impl ChatView {
     }
 
     /// Lo nuevo del turno en curso entra con un fundido corto; el historial no se anima.
-    fn arrive(current: bool, id: String, el: impl IntoElement) -> AnyElement {
-        match current {
+    /// Animado o no lleva la misma identidad: si cambiara, el texto se volvería a crear.
+    fn arrive(&self, current: bool, id: String, el: impl IntoElement) -> AnyElement {
+        let now = Instant::now();
+        let fresh = current && self.status == ChatStatus::Running && {
+            let mut arrived = self.arrived.borrow_mut();
+            let already = if self.returning.get() { now.checked_sub(crate::motion::FAST).unwrap_or(now) } else { now };
+            now.duration_since(*arrived.entry(id.clone()).or_insert(already)) < crate::motion::FAST
+        };
+        match fresh {
             true => crate::motion::fade_in(div().child(el), SharedString::from(id), crate::motion::FAST).into_any_element(),
-            false => el.into_any_element(),
+            false => div().id(SharedString::from(id)).child(el).into_any_element(),
         }
     }
 
@@ -2134,12 +2153,26 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// El texto procesado de la respuesta `(ti, ii)`, al día con lo que haya llegado.
+    fn answer_text(&self, ti: usize, ii: usize, text: &SharedString, cx: &mut Context<Self>) -> Entity<TextViewState> {
+        let mut texts = self.texts.borrow_mut();
+        let (known, state) = texts
+            .entry((ti, ii))
+            .or_insert_with(|| (text.clone(), cx.new(|cx| TextViewState::markdown(text, cx))));
+        // Se pregunta en cada cuadro: si es la misma cadena no hace falta compararla.
+        if known.as_ptr() != text.as_ptr() || known.len() != text.len() {
+            *known = text.clone();
+            state.update(cx, |s, cx| s.set_text(text, cx));
+        }
+        state.clone()
+    }
+
     fn render_item(&self, ti: usize, ii: usize, item: &Item, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let key = ti * 10_000 + ii;
         match item {
             Item::Agent(text) => match self.found_answer(ti, ii, text) {
                 Some(found) => found,
-                None => div().text_sm().line_height(relative(1.6)).child(TextView::markdown(("agent-msg", key), text.clone())).into_any_element(),
+                None => div().text_sm().line_height(relative(1.6)).child(TextView::new(&self.answer_text(ti, ii, text, cx))).into_any_element(),
             },
             Item::Steer(text) => h_flex()
                 .w_full()
@@ -3060,6 +3093,11 @@ impl Render for ChatView {
                 )
             })
             .children(turns.iter().enumerate().map(|(i, t)| self.render_turn(i, t, i < live_upto, i + 1 == count, cx)));
+        self.texts.borrow_mut().retain(|(ti, ii), _| turns.get(*ti).is_some_and(|t| *ii < t.items.len()));
+        self.returning.set(false);
+        if self.status != ChatStatus::Running {
+            self.arrived.borrow_mut().clear();
+        }
 
         let body = match &self.status {
             ChatStatus::Error(e) if turns.is_empty() => div()

@@ -511,9 +511,6 @@ pub struct ProjectView {
     rail_hovered: bool,
     /// Barra plegada abierta encima de todo mientras el cursor está en ella.
     left_peek: bool,
-    layout_collapsed: Entity<ResizableState>,
-    /// Sin columna derecha.
-    layout_wide: Entity<ResizableState>,
     /// Sesión (uid) → PR que hizo.
     session_prs: HashMap<String, u64>,
     /// Sesiones (uid) con su lista de subagentes abierta; se guarda con el proyecto.
@@ -588,7 +585,7 @@ impl ProjectView {
         let actions = cx.new(|_| crate::actions_panel::ActionsPanel::new(repo.clone(), saved_pins));
         let actions_sub = cx.subscribe_in(&actions, window, |this, _, ev: &crate::actions_panel::ActionsEvent, window, cx| match ev {
             crate::actions_panel::ActionsEvent::Finished { title, message } => {
-                let shown = this.right_column_shown(cx) && this.is_section_open(SidePanel::Actions, cx);
+                let shown = this.right_card_shown(cx) && this.is_section_open(SidePanel::Actions, cx);
                 this.notify(title.clone(), message.clone(), shown, window, cx);
                 cx.notify();
             }
@@ -610,12 +607,12 @@ impl ProjectView {
         let layout = cx.new(|_| ResizableState::default());
         let layout_sub = cx.subscribe(&layout, |_, layout, _: &ResizablePanelEvent, cx| {
             let sizes = layout.read(cx).sizes().clone();
-            if sizes.len() == 3 {
-                state::update(cx, |s| {
-                    s.left_width = Some(f32::from(sizes[0]));
-                    s.right_width = Some(f32::from(sizes[2]));
-                });
-            }
+            // Un lado plegado mide 0: se queda con el ancho que tenía.
+            let width = |i: usize| sizes.get(i).map(|w| f32::from(*w)).filter(|w| *w > 0.);
+            state::update(cx, |s| {
+                s.left_width = width(0).or(s.left_width);
+                s.right_width = width(2).or(s.right_width);
+            });
         });
         let key = root.to_string_lossy().into_owned();
         state::update(cx, |s| state::touch_recent(s, &key));
@@ -704,8 +701,6 @@ impl ProjectView {
             left_collapsed: state::get(cx).left_collapsed || (cfg!(feature = "screenshot") && std::env::var("KUAKY_DEMO_COLLAPSED").is_ok()),
             rail_hovered: false,
             left_peek: cfg!(feature = "screenshot") && std::env::var("KUAKY_DEMO_PEEK").is_ok(),
-            layout_collapsed: cx.new(|_| ResizableState::default()),
-            layout_wide: cx.new(|_| ResizableState::default()),
             session_prs: HashMap::new(),
             subagents_open: saved.subagents_open.iter().cloned().collect(),
             collapsed_lines: saved.collapsed_lines.iter().cloned().collect(),
@@ -3754,7 +3749,8 @@ impl ProjectView {
         }
     }
 
-    fn center(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `width`: lo que le toca al centro, para repartirlo entre el chat y el documento.
+    fn center(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.shown_session.and_then(|id| self.tabs.iter().position(|t| t.id == id));
         let doc_pane = self.visible_doc().map(|i| self.doc_pane(i, cx));
         let session_pane = session.map(|i| {
@@ -3791,13 +3787,21 @@ impl ProjectView {
         });
         let session_pane = organizer.or(session_pane);
         let content = match (session_pane, doc_pane) {
-            (Some(s), Some(d)) => h_resizable("center-split")
+            // El lado del documento existe siempre, aunque esté escondido: si el chat cambiara
+            // de sitio al abrir uno, se volvería a crear entero y la ventana parpadearía.
+            (Some(s), doc) => h_resizable("center-split")
                 .with_state(&self.center_split)
                 .with_handle_appearance(right_panel::quiet_handle())
-                .child(resizable_panel().size_range(px(320.)..Pixels::MAX).child(s))
-                .child(resizable_panel().size_range(px(280.)..Pixels::MAX).child(d))
+                .child(resizable_panel().size_range(px(right_panel::CHAT_MIN)..Pixels::MAX).child(s))
+                .child(
+                    resizable_panel()
+                        .size(px((width / 2.).max(DOC_MIN)))
+                        .size_range(px(DOC_MIN)..px((width - right_panel::CHAT_MIN).max(DOC_MIN)))
+                        .fixed()
+                        .visible(doc.is_some())
+                        .children(doc),
+                )
                 .into_any_element(),
-            (Some(s), None) => s.into_any_element(),
             (None, Some(d)) => d.into_any_element(),
             (None, None) => v_flex()
                 .size_full()
@@ -4520,7 +4524,7 @@ impl ProjectView {
 }
 
 impl Render for ProjectView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_shown(cx);
         v_flex()
             .key_context("Project")
@@ -4557,70 +4561,77 @@ impl Render for ProjectView {
                 div().flex_1().min_h_0().child({
                     let saved = state::get(cx);
                     let (left, right) = (saved.left_width.unwrap_or(248.).max(220.), saved.right_width.unwrap_or(256.));
-                    let no_right_column = !self.right_column_shown(cx);
-                    if self.left_collapsed {
-                        h_flex()
-                            .size_full()
-                            .relative()
-                            .child(self.sidebar_rail(cx))
-                            .child(
-                                div().flex_1().min_w_0().h_full().child(
-                                    match no_right_column {
-                                        true => self.center(cx).into_any_element(),
-                                        false => h_resizable("project-layout-folded")
-                                            .with_state(&self.layout_collapsed)
-                                            .with_handle_appearance(right_panel::quiet_handle())
-                                            .child(resizable_panel().child(self.center(cx)))
-                                            .child(resizable_panel().size(px(right)).size_range(px(180.)..px(560.)).child(self.right_panel(cx)))
-                                            .into_any_element(),
-                                    },
-                                ),
+                    let folded_left = self.left_collapsed;
+                    let card = self.right_card_shown(cx);
+                    let strip = self.right_column_shown(cx) && !card;
+                    let taken = if folded_left { 44. } else { left };
+                    let window_width = f32::from(window.viewport_size().width);
+                    let right_max = right_panel::max_width(window_width, taken);
+                    let beside = match (card, strip) {
+                        (true, _) => right.min(right_max),
+                        (_, true) => right_panel::STRIP_SPACE,
+                        _ => 0.,
+                    };
+                    let center = window_width - taken - beside;
+                    h_flex()
+                        .size_full()
+                        .relative()
+                        .when(folded_left, |d| d.child(self.sidebar_rail(cx)))
+                        .child(
+                            div().flex_1().min_w_0().h_full().child(
+                                // Un solo acomodo para todo: al plegar un lado su panel se esconde sin
+                                // perder el ancho, el otro no se mueve y el chat no se vuelve a crear.
+                                h_resizable("project-layout")
+                                    .with_state(&self.layout)
+                                    .with_handle_appearance(right_panel::quiet_handle())
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(left))
+                                            .size_range(px(220.)..px(420.))
+                                            .fixed()
+                                            .visible(!folded_left)
+                                            .children((!folded_left).then(|| self.left_sidebar(cx))),
+                                    )
+                                    .child(resizable_panel().child(self.center(center, cx)))
+                                    .child(
+                                        resizable_panel()
+                                            .size(px(right))
+                                            .size_range(px(right_panel::WIDTH.start)..px(right_max))
+                                            .fixed()
+                                            .visible(card)
+                                            .children(card.then(|| self.right_panel(cx))),
+                                    ),
+                            ),
+                        )
+                        .when(strip, |d| d.child(self.right_strip(cx)))
+                        // Barra completa flotando encima mientras el cursor está en ella.
+                        .when(folded_left && self.left_peek, |d| {
+                            d.child(
+                                div()
+                                    .id("sidebar-peek")
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(left))
+                                    .occlude()
+                                    .shadow_lg()
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        // Con un menú suyo abierto no se pliega (el menú sale fuera de la barra).
+                                        if !*hovered
+                                            && !this.new_session_menu
+                                            && this.new_session_line.is_none()
+                                            && !this.session_filter_menu
+                                            && this.row_menu.is_none()
+                                        {
+                                            this.left_peek = false;
+                                            this.rail_hovered = false;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(self.left_sidebar(cx)),
                             )
-                            // Barra completa flotando encima mientras el cursor está en ella.
-                            .when(self.left_peek, |d| {
-                                d.child(
-                                    div()
-                                        .id("sidebar-peek")
-                                        .absolute()
-                                        .top_0()
-                                        .bottom_0()
-                                        .left_0()
-                                        .w(px(left))
-                                        .occlude()
-                                        .shadow_lg()
-                                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                            // Con un menú suyo abierto no se pliega (el menú sale fuera de la barra).
-                                            if !*hovered
-                                                && !this.new_session_menu
-                                                && this.new_session_line.is_none()
-                                                && !this.session_filter_menu
-                                                && this.row_menu.is_none()
-                                            {
-                                                this.left_peek = false;
-                                                this.rail_hovered = false;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(self.left_sidebar(cx)),
-                                )
-                            })
-                            .into_any_element()
-                    } else if no_right_column {
-                        h_resizable("project-layout-wide")
-                            .with_state(&self.layout_wide)
-                            .with_handle_appearance(right_panel::quiet_handle())
-                            .child(resizable_panel().size(px(left)).size_range(px(220.)..px(420.)).child(self.left_sidebar(cx)))
-                            .child(resizable_panel().child(self.center(cx)))
-                            .into_any_element()
-                    } else {
-                        h_resizable("project-layout")
-                            .with_state(&self.layout)
-                            .with_handle_appearance(right_panel::quiet_handle())
-                            .child(resizable_panel().size(px(left)).size_range(px(220.)..px(420.)).child(self.left_sidebar(cx)))
-                            .child(resizable_panel().child(self.center(cx)))
-                            .child(resizable_panel().size(px(right)).size_range(px(180.)..px(560.)).child(self.right_panel(cx)))
-                            .into_any_element()
-                    }
+                        })
                 }),
             )
             .when_some(self.quick_open.clone(), |d, qo| {
@@ -4809,9 +4820,13 @@ fn terminal_status(t: &TerminalView, now: Instant, unseen_done: bool) -> (&'stat
     }
 }
 
-/// Al cambiar de pestaña, su contenido entra con un fundido corto.
-fn tab_in(tab: &Tab, content: Div) -> gpui_kit::AnimationElement<Div> {
-    crate::motion::fade_in(content, SharedString::from(format!("tab-in-{:?}", tab.id)), crate::motion::FAST)
+/// Lo menos que mide el lado del documento.
+const DOC_MIN: f32 = 280.;
+
+/// El contenido de una pestaña, con su propia identidad. Se cambia de una a otra sin
+/// fundido: empezar desde transparente se ve como un parpadeo en cada clic.
+fn tab_in(tab: &Tab, content: Div) -> Stateful<Div> {
+    content.id(("tab-in", tab.id))
 }
 
 /// Cómo va una sesión: mano con pulso si te espera, spinner si trabaja, palomita

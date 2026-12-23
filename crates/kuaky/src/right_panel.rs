@@ -4,6 +4,9 @@
 //! estuviera abierta, así que todas las filas caben siempre: lo que se desplaza es
 //! el contenido, con una marca abajo cuando queda más por ver. Las terminales van
 //! aparte: se quedan abiertas junto con otra sección.
+//!
+//! Plegada queda en una tira de íconos y el chat usa ese ancho: un clic en un ícono
+//! la abre en esa sección, y la fila de la carpeta la vuelve a plegar.
 
 use super::*;
 use gpui_kit::base::ResizeHandleRenderer;
@@ -11,6 +14,14 @@ use std::rc::Rc;
 
 /// Alto de cada fila de la lista.
 const ROW: f32 = 30.;
+/// Ancho de la tira de íconos, el mismo que la barra izquierda plegada.
+const STRIP: f32 = 44.;
+/// Lo que ocupa con su margen a los lados.
+pub(super) const STRIP_SPACE: f32 = STRIP + 16.;
+/// Entre qué anchos se arrastra la tarjeta.
+pub(super) const WIDTH: std::ops::Range<f32> = 180.0..560.0;
+/// Lo menos que le queda al chat: en una ventana angosta cede la tarjeta.
+pub(super) const CHAT_MIN: f32 = 320.;
 /// Alto de la terminal abierta, con sus pestañas, y hasta dónde baja si no cabe.
 const TERMINAL: f32 = 280.;
 const TERMINAL_MIN: f32 = 110.;
@@ -126,6 +137,17 @@ fn is_open(keys: &[String], p: SidePanel) -> bool {
     }
 }
 
+/// Plegada o no. Mientras no se haya elegido, solo si no hay nada abierto en ella.
+fn is_folded(chosen: Option<bool>, open: Option<&[String]>) -> bool {
+    chosen.unwrap_or_else(|| open.is_none_or(|keys| keys.is_empty()))
+}
+
+/// Hasta dónde puede ensancharse la tarjeta en una ventana de `window` con `left`
+/// ocupado a la izquierda.
+pub(super) fn max_width(window: f32, left: f32) -> f32 {
+    (window - left - CHAT_MIN).clamp(WIDTH.start, WIDTH.end)
+}
+
 /// Lo que queda abierto al abrir o cerrar `p`.
 fn with_section(keys: &[String], p: SidePanel, open: bool) -> Vec<String> {
     SidePanel::ALL
@@ -144,7 +166,32 @@ impl ProjectView {
         state::get(cx).right_open.as_ref().is_some_and(|keys| is_open(keys, p))
     }
 
+    pub(super) fn right_folded(&self, cx: &App) -> bool {
+        let s = state::get(cx);
+        is_folded(s.right_folded, s.right_open.as_deref())
+    }
+
+    /// La tarjeta está a la vista: ni oculta ni plegada.
+    pub(super) fn right_card_shown(&self, cx: &App) -> bool {
+        self.right_column_shown(cx) && !self.right_folded(cx)
+    }
+
+    /// Lo que estaba abierto se queda como estaba para cuando se vuelva a desplegar.
+    fn fold_right_column(&mut self, fold: bool, window: &mut Window, cx: &mut Context<Self>) {
+        state::update(cx, |s| s.right_folded = Some(fold));
+        match fold {
+            // Si se escribía en una terminal de la tarjeta, el teclado vuelve al chat.
+            true => self.focus_active(window, cx),
+            false => self.load_open_sections(cx),
+        }
+        cx.notify();
+    }
+
     fn set_section_open(&mut self, p: SidePanel, open: bool, cx: &mut Context<Self>) {
+        // Abrir o cerrar algo es usar la tarjeta: ya no se pliega por quedar vacía.
+        if state::get(cx).right_folded != Some(false) {
+            state::update(cx, |s| s.right_folded = Some(false));
+        }
         if self.is_section_open(p, cx) != open {
             if p != SidePanel::Terminals {
                 self.right.scroll = ScrollHandle::new();
@@ -217,16 +264,17 @@ impl ProjectView {
         SidePanel::ALL.into_iter().filter(|p| !hidden.iter().any(|h| h == p.key())).collect()
     }
 
-    pub(super) fn right_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Las secciones que tocan ahora, por grupos.
+    fn shown_groups(&self, cx: &App) -> Vec<Vec<SidePanel>> {
         let visible = self.visible_panels(cx);
-        let mut rows = vec![self.folder_row().into_any_element()];
+        let applies = |p: &SidePanel| visible.contains(p) && (self.has_content(*p, cx) || self.right.asked.contains(p));
+        GROUPS.iter().map(|group| group.iter().copied().filter(applies).collect()).collect()
+    }
+
+    pub(super) fn right_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut rows = vec![self.folder_row(cx).into_any_element()];
         rows.extend(self.open_docs_row(cx));
-        for (g, group) in GROUPS.iter().enumerate() {
-            let shown: Vec<SidePanel> = group
-                .iter()
-                .copied()
-                .filter(|p| visible.contains(p) && (self.has_content(*p, cx) || self.right.asked.contains(p)))
-                .collect();
+        for (g, shown) in self.shown_groups(cx).into_iter().enumerate() {
             let mut group: Vec<AnyElement> = shown.into_iter().map(|p| self.right_section(p, cx)).collect();
             if g == 0 {
                 group.extend(self.context_row(cx));
@@ -253,6 +301,106 @@ impl ProjectView {
         v_flex().size_full().p_2().bg(style::bg()).child(card)
     }
 
+    /// Plegada: los íconos de las mismas filas. Su nombre y su dato salen al pasar el
+    /// mouse, y un clic despliega la tarjeta en esa sección.
+    pub(super) fn right_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let folder = icons::ui("folder", px(16.), style::muted());
+        let mut items = vec![
+            Self::strip_icon("strip-folder", folder, format!("{} · unfold", self.folder_name()))
+                .on_click(cx.listener(|this, _, window, cx| this.fold_right_column(false, window, cx)))
+                .into_any_element(),
+        ];
+        items.extend(self.open_docs_icon(cx));
+        for (g, shown) in self.shown_groups(cx).into_iter().enumerate() {
+            let mut group: Vec<AnyElement> = shown.into_iter().map(|p| self.section_icon(p, cx)).collect();
+            if g == 0 {
+                group.extend(self.context_icon(cx));
+            }
+            if g > 0 && !group.is_empty() {
+                items.push(div().flex_none().w(px(20.)).my_1p5().h(px(1.)).bg(style::soft(style::border(), 0.7)).into_any_element());
+            }
+            items.append(&mut group);
+        }
+        let strip = v_flex()
+            .id("right-strip")
+            .w(px(STRIP))
+            .min_h_0()
+            .py_1p5()
+            .items_center()
+            .overflow_y_scroll()
+            .rounded_xl()
+            .border_1()
+            .border_color(style::border())
+            .bg(style::panel())
+            .shadow_md()
+            .children(items);
+        v_flex().flex_none().h_full().p_2().bg(style::bg()).child(strip)
+    }
+
+    /// Un ícono de la tira.
+    pub(super) fn strip_icon(id: impl Into<ElementId>, icon: impl IntoElement, tip: String) -> Stateful<Div> {
+        let tip: SharedString = tip.into();
+        div()
+            .id(id)
+            .size(px(ROW))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|d| d.bg(style::panel_hover()))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(icon)
+    }
+
+    fn section_icon(&self, p: SidePanel, cx: &mut Context<Self>) -> AnyElement {
+        Self::strip_icon(
+            SharedString::from(format!("strip-{}", p.key())),
+            icons::ui(p.icon(), px(16.), style::muted()),
+            self.section_tip(p, cx),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            // Sin terminales, su ícono abre la primera (y con ella la tarjeta).
+            if p == SidePanel::Terminals && this.right_terminals.is_empty() {
+                return this.open_right_terminal(window, cx);
+            }
+            this.fold_right_column(false, window, cx);
+            if !this.is_empty_section(p) {
+                this.set_section_open(p, true, cx);
+            }
+        }))
+        .into_any_element()
+    }
+
+    fn context_icon(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let used = self.shown_chat()?.read(cx).context_used()?;
+        let ring = crate::chat_view::ring(used, crate::chat_view::level_color(used, 65., 85.));
+        Some(
+            Self::strip_icon("strip-context", ring, format!("Context · {used:.0}% used"))
+                .on_click(cx.listener(|this, _, window, cx| this.fold_right_column(false, window, cx)))
+                .into_any_element(),
+        )
+    }
+
+    /// Lo que dice la fila de `p`, en una línea.
+    fn section_tip(&self, p: SidePanel, cx: &App) -> String {
+        let name = match p {
+            SidePanel::Branches => self.git.branch.clone().unwrap_or_else(|| p.label().into()),
+            SidePanel::Changes if self.git.is_merging => "Merge in progress".into(),
+            SidePanel::Changes if self.git.changes.is_empty() => "No changes".into(),
+            SidePanel::Changes => {
+                let (added, removed) = self.git.changed_lines;
+                format!("Changes · +{} −{}", style::thousands(added), style::thousands(removed))
+            }
+            _ => p.label().into(),
+        };
+        match self.section_count(p, cx) {
+            Some(count) => format!("{name} · {count}"),
+            None => name,
+        }
+    }
+
     /// Base de todas las filas: icono y lo que siga.
     pub(super) fn list_row(id: impl Into<ElementId>, icon: &'static str) -> Stateful<Div> {
         h_flex()
@@ -268,15 +416,22 @@ impl ProjectView {
             .child(icons::ui(icon, px(15.), style::muted()))
     }
 
-    /// La carpeta del proyecto y dónde está.
-    fn folder_row(&self) -> impl IntoElement {
-        let name = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tilde(&self.root));
+    fn folder_name(&self) -> String {
+        self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tilde(&self.root))
+    }
+
+    /// La carpeta del proyecto y dónde está. Un clic pliega la tarjeta.
+    fn folder_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let place = self.root.parent().map(tilde).unwrap_or_default().trim_end_matches('/').to_string();
-        let full: SharedString = tilde(&self.root).into();
+        let tip: SharedString = format!("{} · fold to icons", tilde(&self.root)).into();
         Self::list_row("right-folder", "folder")
-            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-            .child(div().flex_none().max_w(px(150.)).truncate().child(name))
+            .cursor_pointer()
+            .hover(|d| d.bg(style::panel_hover()))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(div().flex_none().max_w(px(150.)).truncate().child(self.folder_name()))
             .child(div().flex_1().min_w_0().truncate().text_color(style::faint()).child(format!("· {place}")))
+            .child(icons::ui("chevrons-right", px(13.), style::faint()))
+            .on_click(cx.listener(|this, _, window, cx| this.fold_right_column(true, window, cx)))
     }
 
     /// Cuánto del contexto lleva el chat a la vista.
@@ -449,17 +604,21 @@ impl ProjectView {
 
     /// Dato corto a la derecha de la fila.
     fn section_note(&self, p: SidePanel, cx: &App) -> Option<AnyElement> {
-        let plain = |t: String| Some(div().flex_none().text_color(style::faint()).child(t).into_any_element());
-        let count = |n: usize| (n > 0).then(|| n.to_string()).and_then(plain);
+        let count = self.section_count(p, cx)?;
+        Some(div().flex_none().text_color(style::faint()).child(count).into_any_element())
+    }
+
+    fn section_count(&self, p: SidePanel, cx: &App) -> Option<String> {
+        let count = |n: usize| (n > 0).then(|| n.to_string());
         match p {
             SidePanel::Session => {
                 let (done, total) = self.shown_chat()?.read(cx).plan_progress()?;
-                plain(format!("{done}/{total}"))
+                Some(format!("{done}/{total}"))
             }
             SidePanel::Prs => count(self.open_prs().len()),
             SidePanel::Actions => match self.actions.read(cx).running_count() {
                 0 => None,
-                n => plain(format!("{n} running")),
+                n => Some(format!("{n} running")),
             },
             SidePanel::Map => count(self.lines.lines.iter().filter(|l| !l.archived).count()),
             SidePanel::Terminals => count(self.right_terminals.len()),
@@ -608,7 +767,7 @@ impl ProjectView {
 
 #[cfg(test)]
 mod tests {
-    use super::{GROUPS, PrStep, SidePanel, is_open, pr_step, with_section};
+    use super::{GROUPS, PrStep, SidePanel, is_folded, is_open, max_width, pr_step, with_section};
 
     #[test]
     fn the_terminal_stays_open_beside_another_section() {
@@ -625,6 +784,23 @@ mod tests {
         let old = keys(&[Files, Prs]);
         assert!(is_open(&old, Prs) && !is_open(&old, Files));
         assert_eq!(with_section(&old, Terminals, true), keys(&[Prs, Terminals]));
+    }
+
+    #[test]
+    fn it_starts_folded_only_with_nothing_open() {
+        assert!(is_folded(None, None) && is_folded(None, Some(&[])));
+        assert!(!is_folded(None, Some(&["prs".to_string()])));
+        // Lo que se eligió manda, haya algo abierto o no.
+        assert!(is_folded(Some(true), Some(&["prs".to_string()])));
+        assert!(!is_folded(Some(false), Some(&[])));
+    }
+
+    #[test]
+    fn a_narrow_window_takes_width_from_the_card_not_the_chat() {
+        assert_eq!(max_width(1600., 248.), 560.);
+        assert_eq!(max_width(960., 420.), 220.);
+        // Nunca menos que su mínimo.
+        assert_eq!(max_width(700., 420.), 180.);
     }
 
     /// Una sección fuera de los grupos no saldría nunca en la columna.

@@ -137,11 +137,12 @@ Todo vive en [`motion.rs`](../../crates/kuaky/src/motion.rs): curva de entrada o
 |---|---|---|---|
 | 9 | Todos los "trabajando" (chat, subagentes, Actions) | Spinner de glifo como Claude Code (`· ✢ ✳ ✶ ✻ ✽`), 8 cuadros/s. Antes era un círculo girando a 60 | **Baja** la carga |
 | 10 | Línea de actividad del chat | Un brillo recorre el verbo ("Thinking…", "Running a command…"); quieto mientras espera permiso | 15 cuadros/s, solo esa línea |
-| 11 | Mensajes y tarjetas nuevas del turno en curso | Fundido de 160 ms; el historial no se anima | Solo mientras dura |
+| 11 | Mensajes y tarjetas nuevas del turno en curso | Fundido de 160 ms, una sola vez; el historial no se anima, y al volver a un chat tampoco | Solo mientras dura |
 | 12 | Herramienta en curso | Su ícono parpadea lento (1 por segundo) | 8 cuadros/s |
 | 13 | Al expandir un grupo de herramientas o un razonamiento | El contenido entra con fundido | Solo mientras dura |
 | 14 | Punto de estado en el sidebar | Al cambiar de estado entra con fundido; si pasa a rojo (te necesita) destella dos veces | Solo al cambiar |
-| 15 | Quick open (⌘P), avisos de Actions, cambio de pestaña | Fundido corto | Solo mientras dura |
+| 15 | Quick open (⌘P), avisos de Actions | Fundido corto | Solo mientras dura |
+| 16 | Cambio de sesión o de documento | Sin animación: entrar desde transparente se veía como un parpadeo en cada clic | Ninguno |
 
 **Regla de carga:** lo que se repite usa `with_max_fps` (8 o 15 cuadros/s) y `repeat_synced` para que todo vaya con el mismo reloj; lo que pasa una vez dura menos de 320 ms. Antes, mientras un agente trabajaba, kuaky repintaba la ventana ~60 veces por segundo (medido: 20-44 % de CPU en un MacBook Air M1).
 

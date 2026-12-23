@@ -84,10 +84,13 @@ impl ProjectView {
         cx.notify();
     }
 
-    /// Enseña la columna aunque haya un documento en su lugar.
+    /// Enseña la columna, desplegada, aunque haya un documento en su lugar.
     pub(super) fn reveal_right_column(&mut self, cx: &mut Context<Self>) {
         self.column_beside_doc = self.doc_beside_chat();
-        state::update(cx, |s| s.right_hidden = false);
+        state::update(cx, |s| {
+            s.right_hidden = false;
+            s.right_folded = Some(false);
+        });
     }
 
     /// Quita el documento de la vista sin cerrarlo; vuelve la columna derecha.
@@ -287,13 +290,29 @@ impl ProjectView {
             })
     }
 
-    /// En la columna derecha: vuelve a los documentos que quedaron abiertos.
-    pub(super) fn open_docs_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// El documento al que se vuelve cuando ninguno está a la vista.
+    fn hidden_doc(&self) -> Option<&Tab> {
         if self.visible_doc().is_some() {
             return None;
         }
         let last = self.tabs.iter().find(|t| Some(t.id) == self.shown_doc);
-        let tab = last.or_else(|| self.tabs.iter().rev().find(|t| !is_session(&t.kind)))?;
+        last.or_else(|| self.tabs.iter().rev().find(|t| !is_session(&t.kind)))
+    }
+
+    /// Lo mismo que [`Self::open_docs_row`], en la tira de íconos.
+    pub(super) fn open_docs_icon(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tab = self.hidden_doc()?;
+        let (id, doc) = (tab.id, self.doc_label(tab, cx));
+        Some(
+            Self::strip_icon("strip-open-doc", icons::ui(doc.icon, px(16.), style::muted()), format!("{} · still open", doc.title))
+                .on_click(cx.listener(move |this, _, window, cx| this.show_doc(id, window, cx)))
+                .into_any_element(),
+        )
+    }
+
+    /// En la columna derecha: vuelve a los documentos que quedaron abiertos.
+    pub(super) fn open_docs_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tab = self.hidden_doc()?;
         let (id, doc) = (tab.id, self.doc_label(tab, cx));
         let others = self.tabs.iter().filter(|t| !is_session(&t.kind)).count() - 1;
         Some(
