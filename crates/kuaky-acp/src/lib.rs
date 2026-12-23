@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -243,7 +243,7 @@ type Pending = Arc<Mutex<HashMap<u64, flume::Sender<Result<Value, String>>>>>;
 
 pub struct Client {
     stdin: Arc<Mutex<ChildStdin>>,
-    child: Arc<Mutex<Child>>,
+    child: processes::Agent,
     next_id: AtomicU64,
     pending: Pending,
     events: flume::Receiver<Event>,
@@ -277,8 +277,8 @@ impl Client {
             cmd.creation_flags(0x0800_0000);
         }
         let child = processes::start(&mut cmd).with_context(|| format!("no se pudo iniciar {}", program.display()))?;
-        let stdin = Arc::new(Mutex::new(child.lock().unwrap().stdin.take().context("sin stdin")?));
-        let stdout = child.lock().unwrap().stdout.take().context("sin stdout")?;
+        let stdin = Arc::new(Mutex::new(child.child().stdin.take().context("sin stdin")?));
+        let stdout = child.child().stdout.take().context("sin stdout")?;
         let pending: Pending = Arc::default();
         let (tx, rx) = flume::unbounded();
         let roots: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(vec![cwd.to_path_buf()]));

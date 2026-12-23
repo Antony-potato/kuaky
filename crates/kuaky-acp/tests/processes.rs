@@ -1,11 +1,13 @@
 //! Al cerrar un chat o la app no queda vivo el agente que lanzó el adaptador.
-#![cfg(unix)]
 
 use kuaky_acp::{Client, close_all};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+/// `tasklist` tarda en contestar.
+const SOON: Duration = Duration::from_millis(if cfg!(windows) { 2000 } else { 500 });
 
 fn open(name: &str, stubborn: bool) -> (anyhow::Result<Client>, PathBuf) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mock_agent.py");
@@ -14,20 +16,27 @@ fn open(name: &str, stubborn: bool) -> (anyhow::Result<Client>, PathBuf) {
     if stubborn {
         env.push(("KUAKY_MOCK_STUBBORN".into(), "1".into()));
     }
-    (Client::spawn(Path::new("python3"), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &env), pid_file)
+    (Client::spawn(Path::new(if cfg!(windows) { "python" } else { "python3" }), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &env), pid_file)
 }
 
-fn child_of(pid_file: &Path) -> i32 {
+fn child_of(pid_file: &Path) -> u32 {
     let pid = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
     let _ = std::fs::remove_file(pid_file);
     pid
 }
 
-fn alive(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == 0 }
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
-fn ends_within(pid: i32, limit: Duration) -> bool {
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    let out = std::process::Command::new("tasklist").args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+}
+
+fn ends_within(pid: u32, limit: Duration) -> bool {
     let start = Instant::now();
     while alive(pid) {
         if start.elapsed() > limit {
@@ -57,7 +66,7 @@ fn closing_takes_the_whole_agent() {
     let second = child_of(&file);
     assert!(alive(first) && alive(second));
     close_all();
-    assert!(ends_within(first, Duration::from_millis(500)) && ends_within(second, Duration::from_millis(500)));
+    assert!(ends_within(first, SOON) && ends_within(second, SOON));
     drop((easy, stubborn));
 
     // Y ya no se abre otro.
