@@ -66,6 +66,12 @@ pub struct Settings {
     /// aparte de la principal. `None` = [`DEFAULT_SESSION_LIMIT`]; `Some(0)` = sin límite.
     #[serde(default)]
     pub session_limit: Option<u32>,
+    /// No seguir solo cuando se renueva el límite del plan.
+    #[serde(default)]
+    pub no_auto_continue: bool,
+    /// Modelos que ofreció cada agente la última vez: clave del agente → (valor, nombre).
+    #[serde(default)]
+    pub known_models: HashMap<String, Vec<(String, String)>>,
 }
 
 pub const DEFAULT_SESSION_LIMIT: u32 = 3;
@@ -194,6 +200,9 @@ pub struct SavedSession {
     pub cwd: String,
     #[serde(default)]
     pub worktree: Option<String>,
+    /// Carpeta a la que se cambió el agente, si no es `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub works_in: Option<String>,
     #[serde(default)]
     pub custom_name: Option<String>,
     #[serde(default)]

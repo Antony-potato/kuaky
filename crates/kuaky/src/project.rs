@@ -5,7 +5,7 @@
 use crate::agent_status::AgentState;
 use crate::agent_tasks::TaskWatcher;
 use crate::lines::{LineKind, LineSession, LineStore};
-use crate::chat_view::{ChatEvent, ChatLaunch, ChatStatus, ChatView};
+use crate::chat_view::{ChatEvent, ChatLaunch, ChatStatus, ChatView, PlanUsage};
 use crate::conflict_view::{ConflictEvent, ConflictView};
 use crate::diff_view::DiffView;
 use crate::file_tree::{FileTree, FileTreeEvent};
@@ -789,6 +789,7 @@ impl ProjectView {
                         harness: harness.key().to_string(),
                         cwd: cwd.to_string_lossy().into_owned(),
                         worktree: worktree.clone(),
+                        works_in: None,
                         custom_name: custom_name.clone(),
                         custom_color: *custom_color,
                         conversation,
@@ -808,6 +809,7 @@ impl ProjectView {
                         harness: harness.key().to_string(),
                         cwd: v.launch.cwd.to_string_lossy().into_owned(),
                         worktree: None,
+                        works_in: Some(&v.workdir).filter(|d| **d != v.launch.cwd).map(|d| d.to_string_lossy().into_owned()),
                         custom_name: v.title.clone(),
                         custom_color: None,
                         conversation: Some(conversation),
@@ -1049,6 +1051,7 @@ impl ProjectView {
         }
         if std::env::var("KUAKY_DEMO_LIMITS").is_ok() {
             self.limits = crate::home::demo_limits();
+            self.sync_usage(cx);
         }
         if std::env::var("KUAKY_DEMO_RENAME").is_ok() {
             if let Some(tab) = self.tabs.iter_mut().find(|t| matches!(t.kind, TabKind::Terminal { .. })) {
@@ -1118,15 +1121,29 @@ impl ProjectView {
         }
     }
 
+    fn plan_usage(&self) -> Arc<PlanUsage> {
+        let mut today: Vec<(Agent, u64, u64)> = self.today_by_agent.iter().map(|(a, (turns, tokens))| (*a, *turns, *tokens)).collect();
+        today.retain(|(_, turns, tokens)| *turns > 0 || *tokens > 0);
+        today.sort_by_key(|(_, _, tokens)| std::cmp::Reverse(*tokens));
+        let recent = self.activity.iter().take(5).map(|a| (a.agent, style::model_name(&a.model), format!("{} · {}", human(a.tokens), ago(a.last)))).collect();
+        Arc::new(PlanUsage { limits: self.limits.clone(), today, recent })
+    }
+
+    fn sync_usage(&self, cx: &mut Context<Self>) {
+        let usage = self.plan_usage();
+        for tab in &self.tabs {
+            let TabKind::Chat { view, .. } = &tab.kind else { continue };
+            view.update(cx, |v, cx| {
+                v.plan_usage = usage.clone();
+                cx.notify();
+            });
+        }
+    }
+
     pub fn set_usage(&mut self, events: &[UsageEvent], cx: &mut Context<Self>) {
         self.activity = activity_for(&self.root, events);
         self.today_by_agent = today_usage_by_agent(events);
-        for tab in &self.tabs {
-            if let TabKind::Chat { view, harness } = &tab.kind {
-                let stats = harness.agent().and_then(|a| self.today_by_agent.get(&a).copied());
-                view.update(cx, |v, _| v.today_usage = stats);
-            }
-        }
+        self.sync_usage(cx);
         cx.notify();
     }
 
@@ -1713,6 +1730,8 @@ impl ProjectView {
         // El uid va en las herramientas de kuaky (así sabe qué sesión las llama).
         let uid = opts.uid.clone().unwrap_or_else(crate::terminal_view::new_uid);
         let launch = ChatLaunch {
+            harness,
+            uid: uid.clone(),
             label: harness.label(),
             program,
             args,
@@ -1722,12 +1741,12 @@ impl ProjectView {
             tools: delegate::mcp_server(&uid).into_iter().collect(),
             background: opts.background,
             lazy: opts.lazy,
+            model: None,
         };
         let view = cx.new(|cx| ChatView::new(launch, window, cx));
-        let today_stats = harness.agent().and_then(|a| self.today_by_agent.get(&a).copied());
+        let usage = self.plan_usage();
         view.update(cx, |v, _| {
-            v.uid = uid.clone();
-            v.today_usage = today_stats;
+            v.plan_usage = usage;
             if let Some(title) = opts.title.clone().filter(|t| !t.is_empty()) {
                 v.title = Some(title);
             }
@@ -1790,6 +1809,16 @@ impl ProjectView {
                     }
                 }
                 ChatEvent::OpenPr(n) => this.open_pr(*n, window, cx),
+                // Falta darle los agentes disponibles: todavía no se puede cambiar.
+                ChatEvent::AgentChanged => {}
+                ChatEvent::OpenChanges => {
+                    this.panel = Some(SidePanel::Changes);
+                    cx.notify();
+                }
+                ChatEvent::OpenTerminal => {
+                    let launch = Launch { cwd: view.read(cx).workdir.clone(), command: None, prefill: None, env: Vec::new() };
+                    this.add_terminal(Harness::Shell, launch, None, None, None, None, window, cx);
+                }
                 ChatEvent::MergePr(n) => {
                     let conflicts = this.open_prs().iter().find(|p| p.number == *n).is_some_and(|p| p.has_conflicts());
                     if conflicts {
@@ -2073,6 +2102,7 @@ impl ProjectView {
                         };
                         if this.limits != limits {
                             this.limits = limits;
+                            this.sync_usage(cx);
                             cx.notify();
                         }
                     })
@@ -5215,6 +5245,7 @@ fn with_agent_history(mut sessions: Vec<SavedSession>, root: &Path) -> Vec<Saved
             harness: Harness::Antigravity.key().to_string(),
             cwd: root.to_string_lossy().into_owned(),
             worktree: None,
+            works_in: None,
             custom_name: Some(c.title),
             custom_color: None,
             conversation: Some(c.id),

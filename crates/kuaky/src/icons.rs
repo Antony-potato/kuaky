@@ -58,6 +58,19 @@ pub fn logo(image: Arc<Image>, size: Pixels) -> Img {
     img(image).size(size).flex_none()
 }
 
+/// Botón de solo icono para barras y encabezados.
+pub fn button(id: impl Into<gpui_kit::ElementId>, icon: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+    use gpui_kit::{InteractiveElement as _, ParentElement as _, Styled as _};
+    gpui_kit::div()
+        .id(id)
+        .flex_none()
+        .p_1()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|d| d.bg(crate::style::panel_hover()))
+        .child(ui(icon, gpui_kit::px(15.), crate::style::muted()))
+}
+
 /// Lucide UI icon bundled via `gpui-kit-assets` (`AllAssets`).
 pub fn ui(name: &'static str, size: Pixels, color: impl Into<Hsla>) -> Svg {
     svg()
@@ -73,7 +86,73 @@ mod tests {
 
     #[test]
     fn sidebar_and_panel_icons_exist() {
-        for name in ["archive", "search", "pin", "arrow-up", "arrow-down", "maximize-2", "route", "terminal"] {
+        for name in [
+            "archive",
+            "arrow-down",
+            "arrow-left-right",
+            "arrow-right-left",
+            "arrow-up",
+            "bell",
+            "check",
+            "chevron-down",
+            "circle-check",
+            "clock",
+            "columns-3",
+            "copy",
+            "corner-down-right",
+            "download",
+            "eye",
+            "file",
+            "file-diff",
+            "file-text",
+            "files",
+            "folder",
+            "folder-open",
+            "git-branch",
+            "git-compare",
+            "git-merge",
+            "git-merge-conflict",
+            "git-pull-request",
+            "gauge",
+            "globe",
+            "grip-vertical",
+            "hand",
+            "hourglass",
+            "house",
+            "laptop",
+            "list",
+            "list-checks",
+            "list-tree",
+            "list-filter",
+            "locate-fixed",
+            "maximize-2",
+            "message-square",
+            "message-square-plus",
+            "panel-left",
+            "panel-right",
+            "panel-right-close",
+            "pencil",
+            "pin",
+            "play",
+            "plus",
+            "quote",
+            "refresh-cw",
+            "route",
+            "search",
+            "settings",
+            "shapes",
+            "shield-check",
+            "square-pen",
+            "terminal",
+            "trash",
+            "triangle-alert",
+            "bot",
+            "circle-play",
+            "git-graph",
+            "workflow",
+            "external-link",
+            "x",
+        ] {
             let path = format!("icons/{name}.svg");
             assert!(AllAssets.load(&path).ok().flatten().is_some(), "missing bundled icon: {path}");
         }

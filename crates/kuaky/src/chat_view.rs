@@ -11,7 +11,6 @@
 //! - antes de cada turno se guarda un punto de restauración del código.
 
 use crate::style;
-use crate::terminal_view::new_uid;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
@@ -20,6 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use kuaky_acp::{Client, ConfigOption, Event, FileDiff, PermissionRequest, PlanEntry, PromptBlock, SlashCommand, ToolCall};
 use kuaky_usage::{Agent, AgentLimits, RateWindow};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
@@ -27,7 +27,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-actions!(chat, [PrevPrompt, NextPrompt, TogglePromptList, StopTurn]);
+#[path = "chat_thread.rs"]
+mod chat_thread;
+pub use chat_thread::{ChatAgent, flush as flush_threads};
+use chat_thread::{Participants, Switching};
+#[path = "chat_picker.rs"]
+mod chat_picker;
+#[path = "chat_details.rs"]
+mod chat_details;
+#[path = "chat_usage.rs"]
+mod chat_usage;
+pub use chat_usage::PlanUsage;
+#[path = "chat_box.rs"]
+mod chat_box;
+#[path = "chat_place.rs"]
+mod chat_place;
+#[path = "chat_queue.rs"]
+mod chat_queue;
+#[path = "chat_mentions.rs"]
+mod chat_mentions;
+pub use chat_mentions::Mentionable;
+
+actions!(chat, [PrevPrompt, NextPrompt, TogglePromptList, StopTurn, SteerNow]);
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
@@ -35,12 +56,18 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-down", NextPrompt, Some("ChatView")),
         KeyBinding::new("cmd-shift-j", TogglePromptList, Some("ChatView")),
         KeyBinding::new("ctrl-shift-j", TogglePromptList, Some("ChatView")),
+        // También con el teclado en la caja, que tiene su propio ⌘F.
+        KeyBinding::new("cmd-enter", SteerNow, Some("ChatView > Input")),
+        KeyBinding::new("ctrl-enter", SteerNow, Some("ChatView > Input")),
     ]);
 }
 
 /// Cómo arrancar el agente en modo ACP.
 #[derive(Clone)]
 pub struct ChatLaunch {
+    pub harness: crate::project::Harness,
+    /// Id de la sesión en kuaky (no cambia aunque cambie el agente).
+    pub uid: String,
     pub label: &'static str,
     pub program: PathBuf,
     pub args: Vec<String>,
@@ -55,6 +82,8 @@ pub struct ChatLaunch {
     pub background: bool,
     /// Restaurada en segundo plano al abrir kuaky: no arranca el proceso hasta que el usuario la abre.
     pub lazy: bool,
+    /// Modelo con el que empieza (comparar modelos); `None`: el último que se usó.
+    pub model: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -81,6 +110,8 @@ pub enum ChatEvent {
     Plan(Vec<PlanEntry>),
     /// ID de la sesión del agente (para retomarla después).
     Session(String),
+    /// Este chat sigue ahora con otro agente (`launch.harness`).
+    AgentChanged,
     Title(String),
     /// Encender/apagar las rondas automáticas con la sesión conectada.
     RelayAuto(bool),
@@ -89,6 +120,10 @@ pub enum ChatEvent {
     OpenPr(u64),
     /// Merge (o resolver y merge) del PR de esta sesión.
     MergePr(u64),
+    /// Ver los cambios de la copia en la que trabaja esta sesión.
+    OpenChanges,
+    /// Una terminal en la carpeta donde trabaja esta sesión.
+    OpenTerminal,
 }
 
 /// Conexión con otra sesión (revisor ↔ autor), mostrada arriba del chat.
@@ -124,7 +159,7 @@ impl Detail {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Item {
     // SharedString: el render pasa el texto a TextView en cada frame sin copiarlo.
     Agent(SharedString),
@@ -132,6 +167,8 @@ enum Item {
     Tool(ToolCall),
     Permission { req: PermissionRequest, answer: Option<String> },
     Notice(String),
+    /// Mensaje tuyo que entró con el turno ya en curso.
+    Steer(String),
 }
 
 /// Imagen adjunta a un mensaje (pegada o elegida).
@@ -181,9 +218,11 @@ struct Queued {
     images: Vec<Attachment>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct UserMsg {
     text: String,
+    /// Miniaturas (no se guardan con el hilo).
+    #[serde(skip)]
     images: Vec<Arc<Image>>,
     n: usize,
     at: jiff::Timestamp,
@@ -191,10 +230,14 @@ struct UserMsg {
     checkpoint: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Turn {
     user: Option<UserMsg>,
+    /// Quién respondió (nombre del agente).
+    #[serde(default)]
+    agent: String,
     items: Vec<Item>,
+    #[serde(skip)]
     started: Option<Instant>,
     duration: Option<Duration>,
     /// Archivos cambiados en el turno: ruta → (texto original, texto final).
@@ -202,8 +245,8 @@ struct Turn {
 }
 
 impl Turn {
-    fn new(user: Option<UserMsg>) -> Turn {
-        Turn { user, items: Vec::new(), started: Some(Instant::now()), duration: None, files: BTreeMap::new() }
+    fn new(user: Option<UserMsg>, agent: &str) -> Turn {
+        Turn { user, agent: agent.to_string(), items: Vec::new(), started: Some(Instant::now()), duration: None, files: BTreeMap::new() }
     }
 
     fn record_file(&mut self, path: PathBuf, old: Option<String>, new: String) {
@@ -234,6 +277,7 @@ struct Branch {
 enum Suggestion {
     File(String),
     Command(SlashCommand),
+    Mention(Mentionable),
 }
 
 pub struct ChatView {
@@ -249,6 +293,25 @@ pub struct ChatView {
     pub mentioned_prs: Vec<u64>,
     /// PR de esta sesión: (número, tiene conflictos). Lo pone el proyecto.
     pub pr: Option<(u64, bool)>,
+    /// Rama en la que trabaja. La pone el proyecto.
+    pub place: Option<String>,
+    /// Carpeta donde trabaja ahora: `launch.cwd`, o el worktree al que se cambió el agente.
+    pub workdir: PathBuf,
+    place_hints: Vec<chat_place::Hint>,
+    /// Carpeta de la ventana; si `workdir` es otra, el chat trabaja en su propia copia.
+    pub project: PathBuf,
+    /// Chats y PRs que se pueden mencionar con `@`. Los pone el proyecto.
+    pub mentionables: Arc<Vec<Mentionable>>,
+    /// Los que ya se eligieron en este chat, por lo que quedó escrito.
+    mentioned: HashMap<String, Mentionable>,
+    /// Por qué la cola está parada.
+    hold: Option<chat_queue::Hold>,
+    /// Lo último que se guardó de la cola, para escribir solo si cambia.
+    queue_mark: Option<(u64, Option<chat_queue::Hold>)>,
+    /// El plan rechazó una petición en este turno: cuándo se renueva.
+    limit_rejected: Option<i64>,
+    /// Espera vigente del límite (las anteriores se cancelan solas).
+    limit_watch: u64,
     /// Cuándo empezó y terminó cada subagente (por `toolCallId`).
     subagent_times: HashMap<String, (jiff::Timestamp, Option<jiff::Timestamp>)>,
     last_followed: Option<(String, Option<u32>)>,
@@ -258,7 +321,6 @@ pub struct ChatView {
     /// Versión que se está viendo de cada punto de edición (`None` = la actual).
     viewing: Option<(usize, usize)>,
     plan: Vec<PlanEntry>,
-    plan_open: bool,
     config: Vec<ConfigOption>,
     open_config: Option<String>,
     /// Lista cerrada al pulsar fuera (para que pulsar su propio botón no la reabra).
@@ -273,12 +335,12 @@ pub struct ChatView {
     usage: Option<(u64, u64, Option<f64>)>,
     /// Límites del plan (5 h, semana, Fable): lo último que llegó o se leyó de disco.
     limits: Option<AgentLimits>,
-    /// Uso acumulado de hoy para este agente: (respuestas, tokens).
-    pub today_usage: Option<(u64, u64)>,
-    /// Panel de uso abierto (se abre al pulsar el anillo de contexto).
-    usage_open: bool,
-    /// Panel cerrado al pulsar fuera (para que pulsar el anillo no lo reabra).
-    usage_closed: Option<Instant>,
+    /// Límites de todos los planes, lo gastado hoy y lo reciente. Lo pone el proyecto.
+    pub plan_usage: Arc<PlanUsage>,
+    /// Panel abierto sobre la fila de abajo.
+    meter_open: Option<chat_usage::Meter>,
+    /// Panel cerrado al pulsar fuera (para que pulsar su botón no lo reabra).
+    meter_closed: Option<(chat_usage::Meter, Instant)>,
     /// Último evento del agente (para "no output for 40s").
     last_event: Instant,
     detail: Detail,
@@ -307,6 +369,20 @@ pub struct ChatView {
     deferred_connect: bool,
     /// Conexión vigente: los eventos de un proceso anterior se ignoran.
     conn: u64,
+    /// Agentes con los que se puede seguir este chat (los pone el proyecto).
+    pub agents: Vec<ChatAgent>,
+    /// Qué conoce cada agente del hilo. `None`: nunca se ha cambiado de agente.
+    thread: Option<Participants>,
+    /// Hay un hilo guardado que aún no se ha leído.
+    thread_on_disk: bool,
+    /// Cambio de agente en curso.
+    switching: Option<Switching>,
+    /// Agente elegido mientras el actual trabajaba: entra al terminar el turno.
+    pending_agent: Option<crate::project::Harness>,
+    /// Hasta qué turno sabía el agente antes del contexto recién enviado (por si el turno falla).
+    context_undo: Option<usize>,
+    /// Líneas agregadas y quitadas en todo el chat (se cuentan al acabar cada turno).
+    changed: (usize, usize),
     focus: FocusHandle,
     _sub: Subscription,
 }
@@ -326,7 +402,7 @@ impl ChatView {
             TextareaState::new(window, cx)
                 .auto_grow(1, 10)
                 .submit_on_enter(true)
-                .placeholder(format!("Message {label}…  (@ files, / commands)"))
+                .placeholder(Self::placeholder(label))
         });
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { shift: false, .. } => {
@@ -346,17 +422,28 @@ impl ChatView {
             input.update(cx, |s, cx| s.focus(window, cx));
         }
         let lazy = launch.lazy;
-        #[allow(unused_mut)]
+        let (uid, cwd) = (launch.uid.clone(), launch.cwd.clone());
         let mut this = Self {
             launch,
             status: if lazy { ChatStatus::Ready } else { ChatStatus::Connecting },
-            uid: new_uid(),
+            thread_on_disk: chat_thread::exists(&uid),
+            uid,
             session: None,
             title: None,
             relay: None,
             follow: false,
             mentioned_prs: Vec::new(),
             pr: None,
+            place: None,
+            workdir: cwd.clone(),
+            place_hints: Vec::new(),
+            project: cwd,
+            mentionables: Arc::default(),
+            mentioned: HashMap::new(),
+            hold: None,
+            queue_mark: None,
+            limit_rejected: None,
+            limit_watch: 0,
             subagent_times: HashMap::new(),
             last_followed: None,
             client: None,
@@ -364,7 +451,6 @@ impl ChatView {
             branches: Vec::new(),
             viewing: None,
             plan: Vec::new(),
-            plan_open: true,
             config: Vec::new(),
             open_config: None,
             config_closed: None,
@@ -374,9 +460,9 @@ impl ChatView {
             attachments: Vec::new(),
             usage: None,
             limits: None,
-            today_usage: None,
-            usage_open: false,
-            usage_closed: None,
+            plan_usage: Arc::default(),
+            meter_open: None,
+            meter_closed: None,
             last_event: Instant::now(),
             detail: Detail::Normal,
             expanded: HashSet::new(),
@@ -395,20 +481,37 @@ impl ChatView {
             asleep: false,
             deferred_connect: lazy,
             conn: 0,
+            agents: Vec::new(),
+            thread: None,
+            switching: None,
+            pending_agent: None,
+            context_undo: None,
+            changed: (0, 0),
             focus: cx.focus_handle(),
             _sub: sub,
         };
         #[cfg(feature = "screenshot")]
         {
             this.follow = std::env::var("KUAKY_DEMO_FOLLOW").is_ok();
-            this.usage_open = std::env::var("KUAKY_DEMO_USAGE").is_ok();
+            this.meter_open = match std::env::var("KUAKY_DEMO_USAGE").as_deref() {
+                Ok("context") => Some(chat_usage::Meter::Context),
+                Ok(_) => Some(chat_usage::Meter::Plan),
+                Err(_) => None,
+            };
         }
         if !lazy {
+            this.restore_thread();
             this.connect(cx);
             this.load_files(cx);
         }
+        this.restore_queue(cx);
+        cx.observe_self(|this, _| this.save_queue()).detach();
         this.watch_idle(cx);
         this
+    }
+
+    fn placeholder(label: &str) -> String {
+        format!("Message {label}…  (@ files, chats, PRs · / commands)")
     }
 
     /// Revisa cada minuto si el agente lleva [`IDLE_SLEEP`] sin hacer nada.
@@ -425,11 +528,15 @@ impl ChatView {
     /// Cierra el proceso del agente si está esperando sin nada pendiente.
     /// La conversación queda en pantalla; el próximo mensaje la retoma.
     fn sleep_if_idle(&mut self, cx: &mut Context<Self>) {
+        // Un turno largo se guarda mientras corre, por si kuaky se cierra a la mitad.
+        if self.status == ChatStatus::Running {
+            self.save_thread(cx);
+        }
         let idle = !self.asleep
             && self.status == ChatStatus::Ready
             && self.client.is_some()
             && self.session.is_some()
-            && self.queue.is_empty()
+            && (self.queue.is_empty() || self.hold.is_some())
             && !self.is_waiting_permission()
             && self.last_event.elapsed() >= IDLE_SLEEP;
         if !idle {
@@ -450,6 +557,7 @@ impl ChatView {
             return false;
         }
         self.deferred_connect = false;
+        self.restore_thread();
         self.status = ChatStatus::Connecting;
         cx.emit(ChatEvent::Status);
         self.connect(cx);
@@ -524,16 +632,25 @@ impl ChatView {
         if again {
             launch.resume = self.session.clone().or(launch.resume);
         }
+        // kuaky tiene el hilo completo: lo que repita el agente sobra, y si no puede
+        // retomar su sesión, una nueva recibe el contexto con el próximo mensaje.
+        let tracked = self.thread.is_some();
+        // Un chat sin estrenar: el agente no guarda sesiones vacías, así que no hay nada que perder.
+        let blank = !again && self.title.is_none() && !self.has_turns();
         // Preferencias de la última vez (solo para sesiones nuevas): modelo primero,
         // porque las demás opciones (esfuerzo…) pueden depender de él.
         let mut prefs: Vec<(String, String)> = if again {
             // Al reconectar, lo elegido en esta conversación (modelo, esfuerzo…).
             self.config.iter().map(|o| (o.id.clone(), o.current.clone())).collect()
-        } else if launch.resume.is_none() {
+        } else if launch.resume.is_none() || tracked {
             crate::state::get(cx).settings.chat_prefs.get(launch.label).map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
         } else {
             Vec::new()
         };
+        if let Some(model) = launch.model.clone().filter(|_| !again && launch.resume.is_none()) {
+            prefs.retain(|(id, _)| id != "model");
+            prefs.push(("model".into(), model));
+        }
         prefs.sort_by_key(|(id, _)| (id != "model", id.clone()));
         cx.spawn(async move |this, cx| {
             // `Client::spawn` y `load_session` bloquean esperando al proceso externo (hasta 120 s):
@@ -544,15 +661,38 @@ impl ChatView {
                     let env = vec![("PATH".to_string(), kuaky_git::login_path().to_string_lossy().into_owned())];
                     let client = Arc::new(Client::spawn(&launch.program, &launch.args, &launch.cwd, &env)?);
                     client.set_mcp_servers(launch.tools.clone());
-                    let resumed = launch.resume.is_some() && client.capabilities.load_session;
-                    let mut info = match &launch.resume {
-                        Some(id) if client.capabilities.load_session => client.load_session(&launch.cwd, id)?,
-                        _ => client.new_session_info(&launch.cwd)?,
+                    let (mut info, resumed) = match &launch.resume {
+                        Some(id) if client.capabilities.load_session => match client.load_session(&launch.cwd, id) {
+                            Ok(info) => (info, true),
+                            // Si no contestó a tiempo sigue cargando: no se abandona su sesión, se reintenta.
+                            Err(err) if tracked && err.is::<kuaky_acp::AgentError>() => {
+                                tracing::warn!(%err, agent = launch.label, "no se pudo retomar la sesión; se abre otra con el contexto del hilo");
+                                (client.new_session_info(&launch.cwd)?, false)
+                            }
+                            Err(err) if blank && err.downcast_ref::<kuaky_acp::AgentError>().is_some_and(|e| e.not_found()) => {
+                                (client.new_session_info(&launch.cwd)?, false)
+                            }
+                            Err(err) => return Err(err),
+                        },
+                        _ => (client.new_session_info(&launch.cwd)?, false),
                     };
-                    if again {
-                        // Lo que repite `session/load` ya está en pantalla.
-                        client.events().drain();
+                    let mut state = Vec::new();
+                    if again || tracked {
+                        // Lo que repite `session/load` ya está en pantalla; solo importan sus comandos y su uso.
+                        // Las opciones vigentes son las de la respuesta, no las que mandó antes.
+                        for ev in client.events().drain() {
+                            match ev {
+                                Event::ConfigOptions(opts) if info.config.is_empty() => info.config = opts,
+                                Event::Commands(_) | Event::Usage { .. } => state.push(ev),
+                                _ => {}
+                            }
+                        }
+                    } else if resumed {
+                        // El historial completo, antes de atender un cambio de agente o la cola.
+                        state.extend(client.events().drain());
                     }
+                    // Una sesión retomada conserva sus propias opciones.
+                    let prefs = if again || !resumed { prefs } else { Vec::new() };
                     for (id, value) in &prefs {
                         let applies = info.config.iter().any(|o| &o.id == id && &o.current != value && o.options.iter().any(|v| &v.value == value));
                         if !applies {
@@ -568,7 +708,7 @@ impl ChatView {
                             Err(_) => {}
                         }
                     }
-                    anyhow::Ok((client, info, resumed))
+                    anyhow::Ok((client, info, resumed, state))
                 })();
                 let _ = tx.send(res);
             });
@@ -579,12 +719,15 @@ impl ChatView {
                 },
                 Err(err) => Err(anyhow::anyhow!("could not start connection thread: {err}")),
             };
-            let (client, info, resumed) = match result {
+            let (client, info, resumed, state) = match result {
                 Ok(ok) => ok,
                 Err(err) => {
                     this.update(cx, |this, cx| {
                         let text = format!("{err:#}");
-                        let hint = if text.to_lowercase().contains("auth") {
+                        let gone = this.launch.resume.is_some() && err.downcast_ref::<kuaky_acp::AgentError>().is_some_and(|e| e.not_found());
+                        let hint = if gone {
+                            format!("{} no longer has this conversation on this computer.", this.launch.label)
+                        } else if text.to_lowercase().contains("auth") {
                             format!("{text}\n\nSign in with the agent's own CLI in a terminal (for example `claude` → /login or `agy`), then reopen this chat.")
                         } else {
                             text
@@ -593,9 +736,15 @@ impl ChatView {
                             this.asleep = false;
                             this.current_turn().items.push(Item::Notice(format!("Could not reconnect: {hint}")));
                             this.status = ChatStatus::Exited;
-                        } else {
+                        } else if !this.switch_failed(&hint, cx) {
+                            // Con mensajes en pantalla, el error va al final de la conversación.
+                            if this.has_turns() {
+                                let note = format!("Could not start {}: {hint}", this.launch.label);
+                                this.current_turn().items.push(Item::Notice(note));
+                            }
                             this.status = ChatStatus::Error(hint);
                         }
+                        this.switch_pending(cx);
                         cx.emit(ChatEvent::Status);
                         cx.notify();
                     })
@@ -607,7 +756,7 @@ impl ChatView {
             let conn = this
                 .update(cx, |this, cx| {
                     if again && !this.asleep {
-                        this.current_turn().items.push(Item::Notice(if resumed {
+                        this.current_turn().items.push(Item::Notice(if resumed || tracked {
                             "Reconnected to the agent; the conversation continues.".into()
                         } else {
                             "Reconnected in a new session: this agent can't resume, so it doesn't remember the messages above.".into()
@@ -617,19 +766,30 @@ impl ChatView {
                     this.conn += 1;
                     this.session = Some(info.id.clone());
                     this.config = info.config;
+                    this.remember_models(cx);
                     this.client = Some(client);
                     this.status = ChatStatus::Ready;
+                    this.switch_done();
+                    if blank && !resumed {
+                        this.launch.resume = None;
+                    }
+                    this.thread_connected(&info.id, resumed);
+                    for ev in state {
+                        this.on_event(ev, cx);
+                    }
+                    this.count_changed();
+                    if this.stick_bottom {
+                        this.stick_to_bottom();
+                    }
+                    this.save_thread(cx);
                     // Lo repetido por `session/load` no cuenta como turno en curso.
                     for t in &mut this.turns {
                         t.started = None;
                     }
-                    // Mensajes que llegaron mientras conectaba.
-                    if !this.queue.is_empty() {
-                        let next = this.queue.remove(0);
-                        this.dispatch(next.text, next.images, cx);
-                    }
                     cx.emit(ChatEvent::Session(info.id));
                     cx.emit(ChatEvent::Status);
+                    // Agente elegido o mensajes que llegaron mientras conectaba.
+                    this.run_next(cx);
                     #[cfg(feature = "screenshot")]
                     if let Ok(id) = std::env::var("KUAKY_DEMO_CONFIG") {
                         this.open_config = Some(id);
@@ -651,6 +811,14 @@ impl ChatView {
                         // Proceso cerrado (dormido o reemplazado): sus eventos ya no cuentan.
                         if this.conn != conn {
                             return false;
+                        }
+                        // Agente que se está dejando: solo importa si su proceso se cerró.
+                        if let Some(prev) = &mut this.switching {
+                            if batch.contains(&Event::Exited) {
+                                prev.client = None;
+                            }
+                            prev.missed.extend(batch.into_iter().filter(|e| *e != Event::Exited));
+                            return true;
                         }
                         this.check_manual_scroll();
                         for ev in batch {
@@ -742,23 +910,32 @@ impl ChatView {
 
     fn current_turn(&mut self) -> &mut Turn {
         if self.turns.is_empty() {
-            self.turns.push(Turn::new(None));
+            self.turns.push(Turn::new(None, self.launch.label));
         }
         self.turns.last_mut().expect("there is a turn")
     }
 
     fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
         self.last_event = Instant::now();
+        // Ya contestó: el contexto del relevo le llegó.
+        if matches!(ev, Event::MessageChunk(_) | Event::ThoughtChunk(_) | Event::ToolCall(_) | Event::TurnEnded(_)) {
+            self.context_undo = None;
+        }
         match ev {
             Event::Usage { used, size, cost, rate_limit } => {
                 if size > 0 {
                     self.usage = Some((used, size, cost.or(self.usage.and_then(|u| u.2))));
                 }
                 let now = Some(jiff::Timestamp::now());
+                if let Some(info) = rate_limit.as_ref().filter(|v| v.get("status").and_then(|s| s.as_str()) == Some("rejected")) {
+                    self.limit_rejected = info.get("resetsAt").and_then(|t| t.as_i64());
+                }
                 if let Some(limits) = rate_limit.and_then(|v| kuaky_usage::limits::parse_claude_rate_info(&v, now)) {
                     self.keep_limits(limits, cx);
                 }
             }
+            // El agente repite el mensaje que entró al turno en curso: ya está en pantalla.
+            Event::UserMessageChunk(_) if self.status == ChatStatus::Running => {}
             Event::UserMessageChunk(t) => match self.turns.last_mut() {
                 // Al retomar, los mensajes llegan en trozos: se juntan.
                 Some(turn) if turn.user.is_some() && turn.items.is_empty() => {
@@ -768,7 +945,7 @@ impl ChatView {
                 }
                 _ => {
                     let n = self.turns.iter().filter(|t| t.user.is_some()).count() + 1;
-                    let mut turn = Turn::new(Some(UserMsg { text: t, images: Vec::new(), n, at: jiff::Timestamp::now(), checkpoint: None }));
+                    let mut turn = Turn::new(Some(UserMsg { text: t, images: Vec::new(), n, at: jiff::Timestamp::now(), checkpoint: None }), self.launch.label);
                     turn.started = None;
                     self.turns.push(turn);
                 }
@@ -793,6 +970,7 @@ impl ChatView {
                 }
                 turn.items.push(Item::Tool(call));
                 self.track_subagent(&id);
+                self.note_place(&id);
                 self.follow_tool(&id, cx);
             }
             Event::ToolCallUpdate(update) => {
@@ -851,10 +1029,14 @@ impl ChatView {
                         if !update.locations.is_empty() {
                             call.locations = update.locations;
                         }
+                        if update.folder.is_some() {
+                            call.folder = update.folder;
+                        }
                     }
                     None => turn.items.push(Item::Tool(update.clone())),
                 }
                 self.track_subagent(&update.id);
+                self.note_place(&update.id);
                 self.follow_tool(&update.id, cx);
             }
             Event::FileWritten { path, old_text, new_text } => self.current_turn().record_file(path, old_text, new_text),
@@ -885,6 +1067,8 @@ impl ChatView {
                     self.config = opts;
                 }
             }
+            // Con varios agentes manda el título que ya tiene: el del nuevo saldría del contexto que recibió.
+            Event::Title(_) if self.thread.is_some() && self.title.is_some() => {}
             Event::Title(t) => {
                 self.title = Some(t.clone());
                 cx.emit(ChatEvent::Title(t));
@@ -905,8 +1089,11 @@ impl ChatView {
                         turn.items.push(Item::Notice(msg));
                     }
                 }
+                self.count_changed();
+                self.check_limit(None, cx);
                 cx.emit(ChatEvent::TurnDone);
                 cx.emit(ChatEvent::Status);
+                self.save_thread(cx);
                 #[cfg(feature = "screenshot")]
                 if std::env::var("KUAKY_DEMO_REVIEW").is_ok() {
                     if let Some(turn) = self.turns.last() {
@@ -914,21 +1101,25 @@ impl ChatView {
                         cx.emit(ChatEvent::OpenReview { title: "Review · message #1".into(), files });
                     }
                 }
-                if !self.queue.is_empty() {
-                    let next = self.queue.remove(0);
-                    self.dispatch(next.text, next.images, cx);
-                }
+                self.run_next(cx);
             }
             Event::Error(e) => {
+                self.context_failed();
                 // Si el agente ya se cayó, este error es solo el turno que quedó cortado.
                 if self.status != ChatStatus::Exited && self.status != ChatStatus::Connecting {
                     self.status = ChatStatus::Ready;
                     self.current_turn().items.push(Item::Notice(format!("Error: {e}")));
+                    self.check_limit(Some(&e), cx);
                 }
                 cx.emit(ChatEvent::Status);
+                self.save_thread(cx);
+                if self.status == ChatStatus::Ready {
+                    self.switch_pending(cx);
+                }
             }
             Event::Exited => {
                 let was_running = self.status == ChatStatus::Running;
+                self.context_failed();
                 self.status = ChatStatus::Exited;
                 self.client = None;
                 if let Some(turn) = self.turns.last_mut() {
@@ -942,6 +1133,10 @@ impl ChatView {
                     "The agent process stopped.".into()
                 }));
                 cx.emit(ChatEvent::Status);
+                self.save_thread(cx);
+                if self.switch_pending(cx) {
+                    return;
+                }
                 // Un reintento solo (no más de 2 en 5 minutos, por si se cae en bucle).
                 self.reconnects.retain(|t| t.elapsed() < Duration::from_secs(300));
                 if self.reconnects.len() < 2 && !crate::app::quitting() {
@@ -969,17 +1164,23 @@ impl ChatView {
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
         self.suggestions.clear();
         let images = std::mem::take(&mut self.attachments);
+        // Escribir algo es la señal para seguir con lo que esperaba.
+        self.hold = None;
         if let Some(at) = self.editing.take() {
             self.fork_at(at, text, cx);
             return;
         }
         match self.status {
-            ChatStatus::Ready => self.dispatch(text, images, cx),
+            // Lo que ya esperaba en la cola sale primero.
+            ChatStatus::Ready if !self.queue.is_empty() => {
+                self.queue.push(Queued { text, images });
+                self.run_next(cx);
+            }
+            ChatStatus::Ready | ChatStatus::Error(_) | ChatStatus::Exited => self.dispatch(text, images, cx),
             ChatStatus::Running | ChatStatus::Connecting => {
                 self.queue.push(Queued { text, images });
                 cx.notify();
             }
-            _ => {}
         }
     }
 
@@ -1095,6 +1296,20 @@ impl ChatView {
         self.turns.iter().any(|t| t.user.is_some() || !t.items.is_empty())
     }
 
+    /// Nadie ha escrito nada aquí: no hay conversación que retomar.
+    pub fn is_blank(&self) -> bool {
+        self.launch.resume.is_none() && self.title.is_none() && !self.has_turns() && self.queue.is_empty() && !self.keeps_thread()
+    }
+
+    /// Líneas agregadas y quitadas por el agente en este chat.
+    pub fn lines_changed(&self) -> (usize, usize) {
+        self.changed
+    }
+
+    fn count_changed(&mut self) {
+        self.changed = self.turns.iter().map(Turn::stats).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    }
+
     /// Mensajes en cola (llegaron mientras el agente estaba ocupado).
     pub fn queued(&self) -> usize {
         self.queue.len()
@@ -1114,10 +1329,17 @@ impl ChatView {
 
     /// Envía un mensaje armado por kuaky (p. ej. comentarios de revisión); en cola si está ocupado.
     pub fn submit_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.hold == Some(chat_queue::Hold::Restored) {
+            self.hold = None;
+        }
         match self.status {
-            ChatStatus::Ready => self.dispatch(text, Vec::new(), cx),
+            _ if self.hold.is_some() => self.queue.push(Queued { text, images: Vec::new() }),
+            ChatStatus::Ready if !self.queue.is_empty() => {
+                self.queue.push(Queued { text, images: Vec::new() });
+                self.run_next(cx);
+            }
+            ChatStatus::Ready | ChatStatus::Error(_) | ChatStatus::Exited => self.dispatch(text, Vec::new(), cx),
             ChatStatus::Running | ChatStatus::Connecting => self.queue.push(Queued { text, images: Vec::new() }),
-            _ => {}
         }
         cx.notify();
     }
@@ -1159,7 +1381,7 @@ impl ChatView {
 
     /// Envía un mensaje: guarda un punto de restauración y arma los bloques
     /// (texto + archivos mencionados con `@`).
-    fn dispatch(&mut self, text: String, images: Vec<Attachment>, cx: &mut Context<Self>) {
+    fn dispatch(&mut self, text: String, mut images: Vec<Attachment>, cx: &mut Context<Self>) {
         let (Some(client), Some(session)) = (self.client.clone(), self.session.clone()) else {
             self.queue.insert(0, Queued { text, images });
             // Sin agente vivo: se reconecta y el mensaje sale al conectar.
@@ -1169,29 +1391,36 @@ impl ChatView {
                 self.wake(cx);
             } else if self.status == ChatStatus::Exited {
                 self.reconnect(cx);
+            } else if matches!(self.status, ChatStatus::Error(_)) {
+                self.retry_connect(cx);
             }
             return;
         };
+        // Se adjuntaron con otro agente y este no las acepta.
+        let mut left_out = None;
+        if !images.is_empty() && !client.capabilities.image {
+            left_out = Some(format!("{} doesn't accept images in chat: {} not sent.", self.launch.label, images.len()));
+            if text.is_empty() {
+                self.attachments.append(&mut images);
+                self.current_turn().items.extend(left_out.map(Item::Notice));
+                cx.notify();
+                return;
+            }
+            images.clear();
+        }
         let n = self.turns.iter().filter(|t| t.user.is_some()).count() + 1;
         let mut blocks = Vec::new();
-        if !text.is_empty() {
-            blocks.push(PromptBlock::Text(text.clone()));
-        }
-        for img in &images {
-            blocks.push(PromptBlock::Image { data: img.data.clone(), mime: img.mime.clone() });
-        }
-        for mention in mentions(&text) {
-            let path = self.launch.cwd.join(&mention);
-            if path.is_file() {
-                blocks.push(PromptBlock::ResourceLink { uri: kuaky_lsp::path_to_uri(&path), name: mention });
-            }
-        }
+        let context = self.missing_context(&text);
+        let with_context = context.is_some();
+        blocks.extend(context.map(PromptBlock::Text));
+        blocks.extend(self.prompt_blocks(&text, &images, cx));
         let cwd = self.launch.cwd.clone();
         let checkpoint_name = format!("{}/{n}", self.uid);
         let checkpoint = kuaky_git::Repo::discover(&cwd).and_then(|repo| repo.checkpoint(&checkpoint_name).ok());
         self.viewing = None;
         let shown_images = images.iter().map(|i| i.image.clone()).collect();
-        self.turns.push(Turn::new(Some(UserMsg { text: text.clone(), images: shown_images, n, at: jiff::Timestamp::now(), checkpoint })));
+        self.turns.push(Turn::new(Some(UserMsg { text: text.clone(), images: shown_images, n, at: jiff::Timestamp::now(), checkpoint }), self.launch.label));
+        self.current_turn().items.extend(left_out.map(Item::Notice));
         self.last_event = Instant::now();
         if let Err(err) = client.prompt_blocks(&session, &blocks) {
             self.current_turn().items.push(Item::Notice(format!("Failed to send: {err:#}")));
@@ -1208,6 +1437,8 @@ impl ChatView {
             cx.notify();
             return;
         }
+        self.context_sent(with_context, &text);
+        self.save_thread(cx);
         cx.emit(ChatEvent::Prompt(text));
         self.status = ChatStatus::Running;
         self.stick_to_bottom();
@@ -1225,6 +1456,8 @@ impl ChatView {
                 self.wake(cx);
             } else if self.status == ChatStatus::Exited {
                 self.reconnect(cx);
+            } else if matches!(self.status, ChatStatus::Error(_)) {
+                self.retry_connect(cx);
             }
             self.current_turn().items.push(Item::Notice("Reconnecting to the agent: edit the message again once it's ready.".into()));
             cx.notify();
@@ -1236,7 +1469,7 @@ impl ChatView {
         };
         let tail: Vec<Turn> = self.turns.drain(pos..).collect();
         self.branches.push(Branch { at, turns: tail });
-        let context = transcript(&self.turns, 6000);
+        let context = if self.thread_forked(pos) { String::new() } else { transcript(&self.turns, 6000) };
         let Some(client) = self.client.clone() else { return };
         let cwd = self.launch.cwd.clone();
         self.status = ChatStatus::Connecting;
@@ -1246,6 +1479,7 @@ impl ChatView {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(info) => {
                     this.session = Some(info.id.clone());
+                    this.thread_connected(&info.id, false);
                     if !info.config.is_empty() {
                         this.config = info.config;
                     }
@@ -1334,6 +1568,18 @@ impl ChatView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Los modelos que ofrece este agente, para elegirlos sin abrir un chat (comparar).
+    fn remember_models(&self, cx: &mut Context<Self>) {
+        let Some(models) = self.config.iter().find(|o| o.category == "model") else { return };
+        let models: Vec<(String, String)> = models.options.iter().map(|v| (v.value.clone(), v.name.clone())).collect();
+        let key = self.launch.harness.key();
+        if !models.is_empty() && crate::state::get(cx).settings.known_models.get(key) != Some(&models) {
+            crate::state::update(cx, |s| {
+                s.settings.known_models.insert(key.to_string(), models);
+            });
+        }
     }
 
     fn restore(&mut self, sha: String, n: usize, cx: &mut Context<Self>) {
@@ -1441,9 +1687,13 @@ impl ChatView {
                     .collect();
             }
         } else if let Some(query) = trailing_mention(&text) {
-            if let Some(files) = &self.files {
-                self.suggestions = rank_files(files, query, 8).into_iter().map(Suggestion::File).collect();
+            // Con `@#` o `@chat:` solo se buscan PRs o chats; si no, primero los archivos.
+            let only_mentions = query.starts_with('#') || query.starts_with("chat:");
+            let mut mentioned = self.mention_matches(query, if only_mentions { 8 } else { 4 });
+            if let Some(files) = self.files.as_ref().filter(|_| !only_mentions) {
+                self.suggestions = rank_files(files, query, 8 - mentioned.len()).into_iter().map(Suggestion::File).collect();
             }
+            self.suggestions.append(&mut mentioned);
         }
         cx.notify();
     }
@@ -1456,6 +1706,11 @@ impl ChatView {
             Suggestion::File(path) => {
                 let cut = text.rfind('@').unwrap_or(text.len());
                 format!("{}@{} ", &text[..cut], path)
+            }
+            Suggestion::Mention(m) => {
+                self.mention_chosen(&m, cx);
+                let cut = text.rfind('@').unwrap_or(text.len());
+                format!("{}@{} ", &text[..cut], m.token)
             }
         };
         self.input.update(cx, |s, cx| s.set_value(new, window, cx));
@@ -1557,28 +1812,46 @@ impl ChatView {
         }
     }
 
+    /// Qué hace el turno ahora mismo, en dos o tres palabras.
+    fn doing(turn: &Turn) -> &'static str {
+        match turn.items.last() {
+            Some(Item::Tool(c)) if matches!(c.status.as_deref(), Some("in_progress") | Some("pending") | None) => match c.kind.as_deref() {
+                Some("execute") => "Running a command",
+                Some("edit") => "Editing",
+                Some("read") => "Reading",
+                Some("search") => "Searching",
+                Some("fetch") => "Fetching",
+                _ => "Using a tool",
+            },
+            Some(Item::Thought(_)) => "Thinking",
+            Some(Item::Agent(_)) => "Writing",
+            _ => "Working",
+        }
+    }
+
+    /// Para la lista de sesiones: lo que te pide o el paso en el que va (`None` si está quieta).
+    pub fn activity(&self) -> Option<String> {
+        let asked = self.turns.iter().rev().flat_map(|t| t.items.iter().rev()).find_map(|i| match i {
+            Item::Permission { req, answer: None } => Some(req.title.lines().next().unwrap_or_default().to_string()),
+            _ => None,
+        });
+        if asked.is_some() {
+            return asked;
+        }
+        if self.status != ChatStatus::Running {
+            return None;
+        }
+        let step = self.plan.iter().find(|e| e.status == "in_progress").map(|e| e.content.clone());
+        step.or_else(|| self.turns.last().map(|t| Self::doing(t).to_string()))
+    }
+
     /// Línea viva mientras el agente trabaja: qué hace, cuánto lleva y si está callado.
     fn activity_line(&self, turn: &Turn) -> impl IntoElement {
         let waiting = self.is_waiting_permission();
-        let doing = match turn.items.last() {
-            _ if waiting => "Waiting for your answer".to_string(),
-            Some(Item::Tool(c)) if matches!(c.status.as_deref(), Some("in_progress") | Some("pending") | None) => {
-                match c.kind.as_deref() {
-                    Some("execute") => "Running a command".into(),
-                    Some("edit") => "Editing".into(),
-                    Some("read") => "Reading".into(),
-                    Some("search") => "Searching".into(),
-                    Some("fetch") => "Fetching".into(),
-                    _ => "Using a tool".into(),
-                }
-            }
-            Some(Item::Thought(_)) => "Thinking".into(),
-            Some(Item::Agent(_)) => "Writing".into(),
-            _ => "Working".into(),
-        };
+        let doing = if waiting { "Waiting for your answer" } else { Self::doing(turn) };
         let elapsed = turn.started.map(|s| s.elapsed()).unwrap_or_default();
         let quiet = self.last_event.elapsed();
-        let color: Hsla = if waiting { style::warn().into() } else { style::accent().into() };
+        let color: Hsla = if waiting { style::accent().into() } else { style::text().into() };
         h_flex()
             .gap_2()
             .items_center()
@@ -1590,7 +1863,7 @@ impl ChatView {
                 false => crate::motion::shimmer(
                     SharedString::from(format!("chat-verb-{doing}")),
                     format!("{doing}…"),
-                    style::soft(style::accent(), 0.65),
+                    style::muted().into(),
                     style::text().into(),
                 )
                 .into_any_element(),
@@ -1609,14 +1882,10 @@ impl ChatView {
         let n = turn.user.as_ref().map(|u| u.n).unwrap_or(0);
         let open = self.expanded.contains(&(ti, usize::MAX));
         v_flex()
-            .rounded_lg()
-            .border_1()
-            .border_color(style::border())
             .child(
                 h_flex()
                     .id(("changes", ti))
-                    .px_3()
-                    .py_1p5()
+                    .py_1()
                     .gap_2()
                     .items_center()
                     .text_xs()
@@ -1639,10 +1908,9 @@ impl ChatView {
                             .px_2()
                             .py_0p5()
                             .rounded_md()
-                            .border_1()
-                            .border_color(style::border())
+                            .bg(style::panel_hover())
                             .text_color(style::text())
-                            .hover(|d| d.bg(style::panel_hover()))
+                            .hover(|d| d.bg(style::border()))
                             .child("Review")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -1659,11 +1927,9 @@ impl ChatView {
                     let (a, r) = count_text_changes(old.as_deref(), new);
                     let (path, old) = (path.clone(), old.clone());
                     h_flex()
-                        .px_3()
+                        .pl_5()
                         .py_1()
                         .gap_2()
-                        .border_t_1()
-                        .border_color(style::border())
                         .text_xs()
                         .child(crate::icons::ui("file", px(11.), style::faint()))
                         .child(div().flex_1().min_w_0().truncate().text_color(style::muted()).child(name.clone()))
@@ -1737,7 +2003,9 @@ impl ChatView {
                             img_el(img.clone()).max_h(px(160.)).max_w(px(240.)).rounded_md()
                         })))
                     })
-                    .when(!user.text.is_empty(), |d| d.child(div().text_sm().whitespace_normal().child(user.text.clone()))),
+                    .when(!user.text.is_empty(), |d| {
+                        d.child(div().text_sm().whitespace_normal().child(user.text.clone()))
+                    }),
             )
             .child(
                 h_flex()
@@ -1803,7 +2071,21 @@ impl ChatView {
     fn render_item(&self, ti: usize, ii: usize, item: &Item, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let key = ti * 10_000 + ii;
         match item {
-            Item::Agent(text) => div().text_sm().child(TextView::markdown(("agent-msg", key), text.clone())).into_any_element(),
+            Item::Agent(text) => div().text_sm().line_height(relative(1.6)).child(TextView::markdown(("agent-msg", key), text.clone())).into_any_element(),
+            Item::Steer(text) => h_flex()
+                .w_full()
+                .justify_end()
+                .child(
+                    v_flex()
+                        .max_w(relative(0.82))
+                        .px_4()
+                        .py_2()
+                        .rounded(px(16.))
+                        .bg(style::panel_hover())
+                        .child(div().text_xs().text_color(style::faint()).child("Added while it worked"))
+                        .child(div().text_sm().whitespace_normal().child(text.clone())),
+                )
+                .into_any_element(),
             Item::Thought(text) => {
                 let open = self.detail != Detail::Normal || self.expanded.contains(&(ti, ii));
                 v_flex()
@@ -1847,15 +2129,13 @@ impl ChatView {
                         .gap_2()
                         .p_3()
                         .rounded_lg()
-                        .border_1()
-                        .border_color(style::soft(style::warn(), if pending { 0.7 } else { 0.3 }))
-                        .bg(style::soft(style::warn(), 0.07))
+                        .bg(style::panel_hover())
                         .child(
                             h_flex()
                                 .gap_2()
                                 .items_center()
                                 .text_sm()
-                                .child(crate::icons::ui("triangle-alert", px(14.), style::warn()))
+                                .child(crate::icons::ui("hand", px(14.), if pending { style::accent() } else { style::muted() }))
                                 .child(div().flex_1().child(req.title.clone())),
                         )
                         .when(pending, |d| {
@@ -1973,7 +2253,6 @@ impl ChatView {
         if failed > 0 {
             parts.push(div().text_color(style::bad()).child(format!("({failed} failed)")).into_any_element());
         }
-        let answered: Vec<(usize, &Item)> = ids.iter().filter_map(|&i| turn.items.get(i).map(|it| (i, it))).filter(|(_, it)| matches!(it, Item::Permission { .. })).collect();
 
         v_flex()
             .gap_1p5()
@@ -2007,9 +2286,30 @@ impl ChatView {
                 d.child(crate::motion::fade_in(body, SharedString::from(format!("group-open-{ti}-{first}")), crate::motion::FAST))
             })
             .when(!open, |d| {
-                d.when_some(current, |d, c| d.child(self.tool_card(ti * 10_000 + 9_999, c, &steps_of(turn, &c.id), cx)))
-                    .when(answered.is_empty(), |d| d)
+                d.when_some(current, |d, c| d.child(self.current_tool(c, &steps_of(turn, &c.id))))
             })
+            .into_any_element()
+    }
+
+    /// La herramienta en curso en una línea: icono y lo que ejecuta (con un subagente, su último paso).
+    fn current_tool(&self, call: &ToolCall, steps: &[&ToolCall]) -> AnyElement {
+        let icon = match call.kind.as_deref() {
+            _ if call.is_subagent() => "bot",
+            Some("execute") => "terminal",
+            Some("edit" | "delete" | "move") => "pencil",
+            Some("search") => "search",
+            Some("fetch") => "globe",
+            _ => "file-text",
+        };
+        let first = |c: &ToolCall| c.title.as_deref().and_then(|t| t.lines().next()).unwrap_or_default().to_string();
+        h_flex()
+            .gap_2()
+            .items_center()
+            .text_xs()
+            .text_color(style::muted())
+            .child(crate::icons::ui(icon, px(13.), style::muted()))
+            .child(div().min_w_0().truncate().font_family(style::mono_font()).child(first(call)))
+            .when_some(steps.last(), |d, s| d.child(div().flex_1().min_w_0().truncate().text_color(style::faint()).child(first(s))))
             .into_any_element()
     }
 
@@ -2019,7 +2319,7 @@ impl ChatView {
         let (status_icon, color): (&'static str, Hsla) = match status {
             "completed" => ("check", style::good().into()),
             "failed" => ("x", style::bad().into()),
-            "in_progress" => ("loader-circle", style::accent().into()),
+            "in_progress" => ("loader-circle", style::text().into()),
             _ => ("circle-dashed", style::faint().into()),
         };
         let subagent_label = call.subagent.as_ref().map(|(kind, _)| format!("Subagent · {kind}"));
@@ -2040,8 +2340,6 @@ impl ChatView {
         let title: String = title.lines().take(6).collect::<Vec<_>>().join("\n");
         v_flex()
             .rounded_md()
-            .border_1()
-            .border_color(style::border())
             .bg(style::panel())
             .child(
                 h_flex()
@@ -2063,7 +2361,7 @@ impl ChatView {
                         d.child(
                             div()
                                 .id(("tool-loc", key))
-                                .text_color(style::accent())
+                                .text_color(style::text())
                                 .cursor_pointer()
                                 .hover(|d| d.text_color(style::text()))
                                 .child(label)
@@ -2109,7 +2407,7 @@ impl ChatView {
                     .border_t_1()
                     .border_color(style::border())
                     .text_xs()
-                    .text_color(style::accent())
+                    .text_color(style::text())
                     .cursor_pointer()
                     .hover(|d| d.text_color(style::text()))
                     .child(format!("Open diff · {file}"))
@@ -2185,7 +2483,7 @@ impl ChatView {
                         let (icon, color): (&'static str, Hsla) = match s.status.as_deref() {
                             Some("completed") => ("check", style::faint().into()),
                             Some("failed") => ("x", style::bad().into()),
-                            _ => ("loader-circle", style::accent().into()),
+                            _ => ("loader-circle", style::text().into()),
                         };
                         let title = s.title.clone().unwrap_or_else(|| s.tool_name.clone().unwrap_or_else(|| "Tool".into()));
                         h_flex()
@@ -2238,52 +2536,23 @@ impl ChatView {
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (status_label, status_color): (String, Hsla) = match &self.status {
-            _ if self.is_waiting_permission() => ("needs you".into(), style::warn().into()),
-            ChatStatus::Connecting => ("connecting…".into(), style::faint().into()),
-            ChatStatus::Ready => ("ready".into(), style::good().into()),
-            ChatStatus::Running => ("working".into(), style::accent().into()),
-            ChatStatus::Error(_) => ("error".into(), style::bad().into()),
-            ChatStatus::Exited => ("closed".into(), style::faint().into()),
+        // Quieta no dice nada: solo se avisa de lo que importa.
+        let status: Option<(&str, Hsla)> = match &self.status {
+            _ if self.is_waiting_permission() => Some(("Needs you", style::accent().into())),
+            ChatStatus::Connecting => Some(("Connecting…", style::faint().into())),
+            ChatStatus::Ready | ChatStatus::Running => None,
+            ChatStatus::Error(_) => Some(("Error", style::bad().into())),
+            ChatStatus::Exited => Some(("Closed", style::faint().into())),
         };
         let title = self.title.clone().or_else(|| self.first_prompt().map(|p| crate::lines::short(p, 60))).unwrap_or_else(|| format!("New {} chat", self.launch.label));
         let list_tip: SharedString = if cfg!(target_os = "macos") { "Your messages (⌘⇧J) · ⌥↑ ⌥↓ jump".into() } else { "Your messages (Ctrl+Shift+J) · Alt+↑ Alt+↓ jump".into() };
         h_flex()
-            .px_4()
+            .px_6()
             .py_2()
             .gap_2()
             .items_center()
-            .border_b_1()
-            .border_color(style::border())
             .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(title))
-            .child(h_flex().gap_1().items_center().text_xs().text_color(status_color).child(div().size(px(6.)).rounded_full().bg(status_color)).child(status_label))
-            .when_some(self.pr, |d, (n, conflicts)| {
-                d.child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .id("chat-pr")
-                                .gap_1()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .text_xs()
-                                .cursor_pointer()
-                                .text_color(style::muted())
-                                .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-                                .tooltip(|window, cx| Tooltip::new("This session's pull request").build(window, cx))
-                                .child(crate::icons::ui("git-pull-request", px(12.), style::muted()))
-                                .child(format!("#{n}"))
-                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ChatEvent::OpenPr(n)))),
-                        )
-                        .child(
-                            crate::pr_view::merge_button("chat-pr-merge", conflicts, true)
-                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ChatEvent::MergePr(n)))),
-                        ),
-                )
-            })
+            .when_some(status, |d, (label, color)| d.child(div().flex_none().text_xs().text_color(color).child(label)))
             .child(
                 div()
                     .id("follow-agent")
@@ -2293,7 +2562,7 @@ impl ChatView {
                     .when(self.follow, |d| d.bg(style::accent_alpha(0.15)))
                     .hover(|d| d.bg(style::panel_hover()))
                     .tooltip(|window, cx| Tooltip::new("Follow the agent: open the files it reads and edits").build(window, cx))
-                    .child(crate::icons::ui("locate-fixed", px(14.), if self.follow { style::accent() } else { style::muted() }))
+                    .child(crate::icons::ui("locate-fixed", px(14.), if self.follow { style::text() } else { style::muted() }))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let on = !this.follow;
                         this.set_follow(on, cx);
@@ -2313,59 +2582,6 @@ impl ChatView {
                         cx.notify();
                     })),
             )
-    }
-
-    fn plan_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.plan.is_empty() {
-            return None;
-        }
-        let done = self.plan.iter().filter(|e| e.status == "completed").count();
-        let open = self.plan_open;
-        Some(
-            v_flex()
-                .w_full()
-                .max_w(px(Self::COLUMN))
-                .mx_auto()
-                .mt_2()
-                .px_3()
-                .py_2()
-                .gap_1()
-                .rounded_lg()
-                .border_1()
-                .border_color(style::border())
-                .bg(style::panel())
-                .child(
-                    h_flex()
-                        .id("plan-toggle")
-                        .gap_1()
-                        .items_center()
-                        .text_xs()
-                        .text_color(style::muted())
-                        .cursor_pointer()
-                        .child(crate::icons::ui(if open { "chevron-down" } else { "chevron-right" }, px(11.), style::muted()))
-                        .child(format!("Plan · {done}/{}", self.plan.len()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.plan_open = !this.plan_open;
-                            cx.notify();
-                        })),
-                )
-                .when(open, |d| {
-                    d.children(self.plan.iter().map(|e| {
-                        let (icon, color): (&'static str, Hsla) = match e.status.as_str() {
-                            "completed" => ("circle-check", style::good().into()),
-                            "in_progress" => ("loader-circle", style::accent().into()),
-                            _ => ("circle", style::faint().into()),
-                        };
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .text_xs()
-                            .child(crate::icons::ui(icon, px(12.), color))
-                            .child(div().when(e.status == "completed", |d| d.text_color(style::muted())).child(e.content.clone()))
-                    }))
-                })
-                .into_any_element(),
-        )
     }
 
     /// Riel con una marca por cada mensaje tuyo.
@@ -2398,9 +2614,9 @@ impl ChatView {
                     .rounded_sm()
                     .cursor_pointer()
                     .bg(if waiting {
-                        style::warn().into()
-                    } else if current {
                         style::accent().into()
+                    } else if current {
+                        style::text().into()
                     } else {
                         style::soft(style::muted(), 0.6)
                     })
@@ -2410,87 +2626,12 @@ impl ChatView {
         }))
     }
 
-    /// Selectores del agente dentro de la caja (estilo Zed): listas y on/off.
-    fn config_controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let order = |c: &str| match c {
-            "mode" => 0,
-            "model" => 1,
-            "thought_level" => 2,
-            _ => 3,
-        };
-        let mut config: Vec<&ConfigOption> = self.config.iter().filter(|o| !o.options.is_empty()).collect();
-        config.sort_by_key(|o| order(&o.category));
-        config
-            .into_iter()
-            .take(5)
-            .map(|opt| {
-                let id = opt.id.clone();
-                let name: SharedString = opt.name.clone().into();
-                // Opción de dos valores tipo on/off → interruptor.
-                let toggle = (opt.options.len() == 2).then(|| {
-                    let on = opt.options.iter().find(|v| matches!(v.value.to_lowercase().as_str(), "on" | "true" | "enabled" | "yes"))?;
-                    let off = opt.options.iter().find(|v| v.value != on.value)?;
-                    Some((on.value.clone(), off.value.clone()))
-                });
-                if let Some(Some((on, off))) = toggle {
-                    let is_on = opt.current == on;
-                    let next = if is_on { off } else { on };
-                    return h_flex()
-                        .id(SharedString::from(format!("cfg-{}", opt.id)))
-                        .gap_1p5()
-                        .px_1p5()
-                        .py_0p5()
-                        .items_center()
-                        .rounded_md()
-                        .text_xs()
-                        .text_color(style::muted())
-                        .cursor_pointer()
-                        .hover(|d| d.bg(style::panel_hover()))
-                        .child(opt.name.clone())
-                        .child(
-                            div()
-                                .w(px(24.))
-                                .h(px(14.))
-                                .p(px(2.))
-                                .rounded_full()
-                                .bg(if is_on { style::accent().into() } else { style::border() })
-                                .child(div().size(px(10.)).rounded_full().bg(style::text()).when(is_on, |d| d.ml(px(10.)))),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_config(id.clone(), next.clone(), cx)))
-                        .into_any_element();
-                }
-                let value = opt.options.iter().find(|v| v.value == opt.current).map(|v| v.name.clone()).unwrap_or_else(|| opt.current.clone());
-                let open = self.open_config.as_deref() == Some(opt.id.as_str());
-                let menu = if open { self.config_menu(cx) } else { None };
-                h_flex()
-                    .id(SharedString::from(format!("cfg-{}", opt.id)))
-                    .relative()
-                    .gap_0p5()
-                    .px_1p5()
-                    .py_0p5()
-                    .items_center()
-                    .rounded_md()
-                    .text_xs()
-                    .text_color(if open { style::text() } else { style::muted() })
-                    .when(open, |d| d.bg(style::panel_hover()))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(style::panel_hover()))
-                    .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
-                    .child(value)
-                    .child(crate::icons::ui("chevron-down", px(11.), style::faint()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let just_closed = matches!(&this.config_closed, Some((c, at)) if c == &id && at.elapsed() < Duration::from_millis(400));
-                        this.open_config = if just_closed || this.open_config.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) };
-                        this.config_closed = None;
-                        cx.notify();
-                    }))
-                    // La lista sale encima de su botón, flotando sobre el chat.
-                    .when_some(menu, |d, menu| {
-                        d.child(deferred(div().absolute().bottom_full().left_0().mb_1().child(menu)).with_priority(1))
-                    })
-                    .into_any_element()
-            })
-            .collect()
+    /// Abre o cierra la lista `id` (una opción o el agente); solo hay una abierta.
+    fn toggle_menu(&mut self, id: &str, cx: &mut Context<Self>) {
+        let just_closed = matches!(&self.config_closed, Some((c, at)) if c == id && at.elapsed() < Duration::from_millis(400));
+        self.open_config = if just_closed || self.open_config.as_deref() == Some(id) { None } else { Some(id.to_string()) };
+        self.config_closed = None;
+        cx.notify();
     }
 
     /// Lista de valores de la opción abierta (sale encima de la caja).
@@ -2522,7 +2663,7 @@ impl ChatView {
                         .rounded_md()
                         .cursor_pointer()
                         .hover(|d| d.bg(style::panel_hover()))
-                        .child(div().w(px(14.)).pt_0p5().when(selected, |d| d.child(crate::icons::ui("check", px(12.), style::accent()))))
+                        .child(div().w(px(14.)).pt_0p5().when(selected, |d| d.child(crate::icons::ui("check", px(12.), style::text()))))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -2563,15 +2704,6 @@ impl ChatView {
             .detach();
     }
 
-    fn toggle_usage(&mut self, cx: &mut Context<Self>) {
-        let just_closed = self.usage_closed.take().is_some_and(|at| at.elapsed() < Duration::from_millis(400));
-        self.usage_open = !self.usage_open && !just_closed;
-        if self.usage_open {
-            self.load_limits(cx);
-        }
-        cx.notify();
-    }
-
     /// Lee los límites guardados (terminales y otros chats): sirven si este chat
     /// aún no recibió ninguno o si son más nuevos.
     fn load_limits(&self, cx: &mut Context<Self>) {
@@ -2585,231 +2717,17 @@ impl ChatView {
             let _ = this.update(cx, |this, cx| {
                 if this.limits.as_ref().is_none_or(|l| l.updated_at < found.updated_at) {
                     this.limits = Some(found);
+                    this.limits_arrived(cx);
                     cx.notify();
                 }
             });
         })
         .detach();
     }
-
-    /// Contexto usado: anillo y porcentaje. Al pulsarlo abre el panel de uso.
-    fn context_meter(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (used, size, _) = self.usage?;
-        let pct = (used as f64 / size as f64 * 100.).clamp(0., 100.);
-        let color = level_color(pct, 65., 85.);
-        let frac = (pct / 100.) as f32;
-        let open = self.usage_open;
-        Some(
-            h_flex()
-                .id("context-meter")
-                .relative()
-                .gap_1()
-                .px_1p5()
-                .py_0p5()
-                .items_center()
-                .rounded_md()
-                .text_xs()
-                .text_color(color)
-                .cursor_pointer()
-                .hover(|d| d.bg(style::panel_hover()))
-                .when(open, |d| d.bg(style::panel_hover()))
-                .when(!open, |d| d.tooltip(|window, cx| Tooltip::new("Context and plan limits").build(window, cx)))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_usage(cx)))
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            let c = bounds.center();
-                            let r = px(5.5);
-                            let ring = |from: f32, to: f32, color: Hsla, window: &mut Window| {
-                                let steps = 32;
-                                let mut b = PathBuilder::stroke(px(2.));
-                                for i in 0..=steps {
-                                    let a = (from + (to - from) * i as f32 / steps as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-                                    let p = point(c.x + r * a.cos(), c.y + r * a.sin());
-                                    if i == 0 {
-                                        b.move_to(p);
-                                    } else {
-                                        b.line_to(p);
-                                    }
-                                }
-                                if let Ok(path) = b.build() {
-                                    window.paint_path(path, color);
-                                }
-                            };
-                            ring(0., 1., style::border().into(), window);
-                            if frac > 0.005 {
-                                ring(0., frac, color, window);
-                            }
-                        },
-                    )
-                    .size(px(14.)),
-                )
-                .child(format!("{pct:.0}%"))
-                // Sale encima del anillo, alineado a su derecha (el anillo está al borde de la caja).
-                .when(open, |d| {
-                    d.child(deferred(div().absolute().bottom_full().right_0().mb_2().child(self.usage_panel(cx))).with_priority(1))
-                })
-                .into_any_element(),
-        )
-    }
-
-    /// Panel del anillo: contexto de esta sesión (con compactar) y límites del plan.
-    fn usage_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        v_flex()
-            .id("usage-panel")
-            .occlude()
-            .w(px(300.))
-            .p_3()
-            .gap_3()
-            .shadow_lg()
-            .rounded_lg()
-            .border_1()
-            .border_color(style::border())
-            .bg(style::panel())
-            .when_some(self.context_section(cx), |d, s| d.child(s))
-            .when(self.plan_agent().is_some(), |d| d.child(div().h(px(1.)).bg(style::border())).child(self.limits_section()))
-            .when(self.plan_agent().is_none(), |d| {
-                d.child(div().h(px(1.)).bg(style::border())).child(self.today_usage_section())
-            })
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.usage_open = false;
-                this.usage_closed = Some(Instant::now());
-                cx.notify();
-            }))
-            .into_any_element()
-    }
-
-    /// Tokens usados de la ventana, costo y el botón para compactar.
-    fn context_section(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (used, size, cost) = self.usage?;
-        let pct = (used as f64 / size as f64 * 100.).clamp(0., 100.);
-        let color = level_color(pct, 65., 85.);
-        let can_compact = self.commands.iter().any(|c| c.name == "compact");
-        Some(
-            v_flex()
-                .gap_1p5()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .child(eyebrow("CONTEXT · THIS SESSION"))
-                        .child(div().flex_1())
-                        .child(div().text_xs().text_color(color).child(format!("{pct:.0}%"))),
-                )
-                .child(meter_bar(pct, color))
-                .child(
-                    h_flex()
-                        .text_xs()
-                        .text_color(style::muted())
-                        .child(format!("{} of {} tokens", human(used), human(size)))
-                        .child(div().flex_1())
-                        .when_some(cost, |d, c| d.child(format!("cost {}", style::money(c)))),
-                )
-                .when(can_compact, |d| d.child(self.compact_row(pct, cx))),
-        )
-    }
-
-    /// Aviso según lo lleno y botón que manda `/compact` (en cola si el agente trabaja).
-    fn compact_row(&self, pct: f64, cx: &mut Context<Self>) -> impl IntoElement {
-        let (hint, hint_color) = if pct >= 85. {
-            ("Almost full. Compact now to keep working without losing the thread.", style::bad())
-        } else if pct >= 65. {
-            ("Filling up. Compacting summarizes the conversation to free space.", style::warn())
-        } else {
-            ("Compacting summarizes the conversation to free space.", style::faint())
-        };
-        let urgent = pct >= 85.;
-        let tip = if self.status == ChatStatus::Running { "Runs when the agent finishes this turn" } else { "Sends /compact" };
-        h_flex()
-            .gap_2()
-            .pt_1()
-            .items_center()
-            .child(div().flex_1().min_w_0().text_xs().text_color(hint_color).whitespace_normal().child(hint))
-            .child(
-                div()
-                    .id("compact-now")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .text_xs()
-                    .cursor_pointer()
-                    .map(|d| {
-                        if urgent {
-                            d.border_color(style::accent()).bg(style::accent()).text_color(style::on_accent())
-                        } else {
-                            d.border_color(style::border()).text_color(style::text()).hover(|d| d.bg(style::panel_hover()))
-                        }
-                    })
-                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                    .child("Compact")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.usage_open = false;
-                        this.submit_text("/compact".into(), cx);
-                    })),
-            )
-    }
-
-    /// Uso acumulado de hoy para agentes cuya CLI no expone cuotas de plan (p. ej. Antigravity).
-    fn today_usage_section(&self) -> Div {
-        v_flex()
-            .gap_1p5()
-            .child(
-                h_flex()
-                    .items_center()
-                    .child(eyebrow(format!("TODAY · {}", self.launch.label.to_uppercase()))),
-            )
-            .map(|d| match self.today_usage {
-                Some((turns, tokens)) if turns > 0 || tokens > 0 => d
-                    .child(
-                        h_flex()
-                            .text_xs()
-                            .text_color(style::text())
-                            .child(format!("{turns} repl{}", if turns == 1 { "y" } else { "ies" }))
-                            .child(div().flex_1())
-                            .child(div().text_color(style::muted()).child(format!("{} tokens", human(tokens)))),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(style::faint())
-                            .whitespace_normal()
-                            .child(format!("{} does not expose plan quota limits to local tools.", self.launch.label)),
-                    ),
-                _ => d.child(
-                    div()
-                        .text_xs()
-                        .text_color(style::faint())
-                        .whitespace_normal()
-                        .child(format!("{} does not expose plan quota limits; local activity appears here once recorded.", self.launch.label)),
-                ),
-            })
-    }
-
-    /// Ventanas del plan (5 h, semana, Fable) con cuándo se reinician.
-    fn limits_section(&self) -> Div {
-        let now = jiff::Timestamp::now();
-        let tz = jiff::tz::TimeZone::system();
-        let limits = self.limits.as_ref().filter(|l| l.has_any());
-        let updated = limits.and_then(|l| l.updated_at).map(|ts| crate::home::ago(ts, now));
-        v_flex()
-            .gap_2()
-            .child(
-                h_flex()
-                    .items_center()
-                    .child(eyebrow("PLAN LIMITS"))
-                    .child(div().flex_1())
-                    .when_some(updated, |d, u| d.child(div().text_xs().text_color(style::faint()).child(u))),
-            )
-            .map(|d| match limits {
-                Some(l) => d.children(l.windows().map(|w| limit_row(w, now, &tz))),
-                None => d.child(div().text_xs().text_color(style::faint()).whitespace_normal().child("They show up after the agent's next reply.")),
-            })
-    }
 }
 
 /// Una ventana del plan: nombre, % usado, cuándo se reinicia y su barra.
-fn limit_row(w: &RateWindow, now: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> Div {
+pub(crate) fn limit_row(w: &RateWindow, now: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> Div {
     let label = match w.label.as_str() {
         "5h" => "5-hour",
         "week" => "Weekly",
@@ -2831,17 +2749,47 @@ fn limit_row(w: &RateWindow, now: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> D
             h_flex()
                 .gap_2()
                 .text_xs()
-                .child(div().text_color(style::text()).child(label.to_string()))
-                .child(div().text_color(color).child(format!("{used:.0}%")))
-                .child(div().flex_1())
-                .when_some(note, |d, n| d.child(div().text_color(style::faint()).child(n))),
+                .child(div().flex_none().text_color(style::text()).child(label.to_string()))
+                .child(div().flex_none().text_color(color).child(format!("{used:.0}%")))
+                // En la columna angosta cede el reinicio, no el porcentaje.
+                .when_some(note, |d, n| d.child(div().flex_1().min_w_0().truncate().text_right().text_color(style::faint()).child(n))),
         )
         .child(meter_bar(used, color))
 }
 
 /// Etiqueta de sección: mono, mayúsculas y tenue (como en una etiqueta industrial).
-fn eyebrow(text: impl Into<SharedString>) -> Div {
-    div().text_xs().font_family(style::mono_font()).text_color(style::faint()).child(text.into())
+/// Anillo pequeño que se llena de 0 a 100 %.
+pub(crate) fn ring(pct: f64, color: Hsla) -> impl IntoElement {
+    let frac = (pct / 100.).clamp(0., 1.) as f32;
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let c = bounds.center();
+            let r = px(5.5);
+            let arc = |to: f32, color: Hsla, window: &mut Window| {
+                let steps = 32;
+                let mut b = PathBuilder::stroke(px(2.));
+                for i in 0..=steps {
+                    let a = to * i as f32 / steps as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                    let p = point(c.x + r * a.cos(), c.y + r * a.sin());
+                    if i == 0 {
+                        b.move_to(p);
+                    } else {
+                        b.line_to(p);
+                    }
+                }
+                if let Ok(path) = b.build() {
+                    window.paint_path(path, color);
+                }
+            };
+            arc(1., style::border().into(), window);
+            if frac > 0.005 {
+                arc(frac, color, window);
+            }
+        },
+    )
+    .flex_none()
+    .size(px(14.))
 }
 
 /// Barra fina de 0 a 100 %.
@@ -2857,7 +2805,7 @@ fn meter_bar(pct: f64, color: Hsla) -> Div {
 }
 
 /// Color según lo lleno: normal, aviso a partir de `warn` y alerta a partir de `bad`.
-fn level_color(pct: f64, warn: f64, bad: f64) -> Hsla {
+pub(crate) fn level_color(pct: f64, warn: f64, bad: f64) -> Hsla {
     if pct >= bad {
         style::bad().into()
     } else if pct >= warn {
@@ -3001,7 +2949,7 @@ impl Render for ChatView {
                             format!("Start a conversation with {}", self.launch.label)
                         }))
                         .when(!resuming, |d| {
-                            d.child(div().text_xs().child("Mention files with @, run agent commands with /, paste images with ⌘V."))
+                            d.child(div().text_xs().child("Mention files, chats and PRs with @, run agent commands with /, paste images with ⌘V."))
                         }),
                 )
             })
@@ -3108,6 +3056,7 @@ impl Render for ChatView {
                     let (label, detail) = match s {
                         Suggestion::File(p) => (format!("@{p}"), String::new()),
                         Suggestion::Command(c) => (format!("/{}", c.name), c.description.clone()),
+                        Suggestion::Mention(m) => (format!("@{}", m.token), m.title.clone()),
                     };
                     h_flex()
                         .id(("suggestion", i))
@@ -3127,77 +3076,8 @@ impl Render for ChatView {
                 }))
         });
 
-        let queue = (!self.queue.is_empty()).then(|| {
-            v_flex().w_full().max_w(px(Self::COLUMN)).mx_auto().mb_1().gap_0p5().children(self.queue.iter().enumerate().map(|(i, q)| {
-                let shown = if q.images.is_empty() { q.text.clone() } else { format!("{} [+{} image]", q.text, q.images.len()) };
-                h_flex()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .items_center()
-                    .rounded_md()
-                    .bg(style::panel())
-                    .text_xs()
-                    .child(crate::icons::ui("clock", px(12.), style::muted()))
-                    .child(div().flex_1().min_w_0().truncate().text_color(style::muted()).child(format!("Queued: {shown}")))
-                    .child(
-                        div()
-                            .id(("queue-now", i))
-                            .text_color(style::accent())
-                            .cursor_pointer()
-                            .child("Send now")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let q = this.queue.remove(i);
-                                this.queue.insert(0, q);
-                                this.stop(cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(("queue-edit", i))
-                            .text_color(style::muted())
-                            .cursor_pointer()
-                            .child("Edit")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let q = this.queue.remove(i);
-                                this.attachments.extend(q.images);
-                                this.input.update(cx, |s, cx| s.set_value(q.text, window, cx));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(("queue-drop", i))
-                            .cursor_pointer()
-                            .child(crate::icons::ui("x", px(11.), style::faint()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.queue.remove(i);
-                                cx.notify();
-                            })),
-                    )
-            }))
-        });
+        let queue = self.queue_view(cx);
 
-        let running = self.status == ChatStatus::Running;
-        let has_text = !self.input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
-        let weak = cx.entity().downgrade();
-        let textarea = Textarea::new(&self.input).appearance(false).on_paste(move |item, _, cx| {
-            let images: Vec<(ImageFormat, Vec<u8>)> = item
-                .entries()
-                .iter()
-                .filter_map(|e| match e {
-                    ClipboardEntry::Image(img) => Some((img.format, img.bytes.clone())),
-                    _ => None,
-                })
-                .collect();
-            if images.is_empty() {
-                return false;
-            }
-            let _ = weak.update(cx, |this, cx| this.add_images(images, cx));
-            true
-        });
-        let controls = self.config_controls(cx);
-        let detail_tip: SharedString = format!("Detail: {} (Normal → Thinking → Verbose)", self.detail.label()).into();
         let composer = v_flex()
             .px_6()
             .pb_3()
@@ -3211,13 +3091,13 @@ impl Render for ChatView {
                         .mx_auto()
                         .gap_2()
                         .text_xs()
-                        .text_color(style::accent())
-                        .child(crate::icons::ui("pencil", px(11.), style::accent()))
+                        .text_color(style::text())
+                        .child(crate::icons::ui("pencil", px(11.), style::text()))
                         .child(format!("Editing message #{n} — sending starts a new version (the current one is kept). Esc cancels.")),
                 )
             })
             // El agente se cayó: avisar y dejar reconectar (escribir y enviar también reconecta).
-            .when(self.status == ChatStatus::Exited, |d| {
+            .when(self.status == ChatStatus::Exited || (matches!(self.status, ChatStatus::Error(_)) && !turns.is_empty()), |d| {
                 d.child(
                     h_flex()
                         .w_full()
@@ -3245,7 +3125,10 @@ impl Render for ChatView {
                                 .cursor_pointer()
                                 .hover(|d| d.bg(style::panel_hover()))
                                 .child("Reconnect")
-                                .on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| match this.status {
+                                    ChatStatus::Error(_) => this.retry_connect(cx),
+                                    _ => this.reconnect(cx),
+                                })),
                         ),
                 )
             })
@@ -3260,112 +3143,8 @@ impl Render for ChatView {
                         .child("Reconnecting to the agent…"),
                 )
             })
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(Self::COLUMN))
-                    .mx_auto()
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(style::border())
-                    .bg(style::panel())
-                    .when(!self.attachments.is_empty(), |d| {
-                        d.child(h_flex().px_3().pt_3().gap_2().flex_wrap().children(self.attachments.iter().enumerate().map(|(i, a)| {
-                            div()
-                                .relative()
-                                .child(img_el(a.image.clone()).h(px(56.)).max_w(px(96.)).rounded_md())
-                                .child(
-                                    div()
-                                        .id(("drop-image", i))
-                                        .absolute()
-                                        .top(px(-6.))
-                                        .right(px(-6.))
-                                        .p_0p5()
-                                        .rounded_full()
-                                        .bg(style::panel_hover())
-                                        .border_1()
-                                        .border_color(style::border())
-                                        .cursor_pointer()
-                                        .child(crate::icons::ui("x", px(10.), style::muted()))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.attachments.remove(i);
-                                            cx.notify();
-                                        })),
-                                )
-                        })))
-                    })
-                    .child(div().px_3().pt_2().child(textarea))
-                    .child(
-                        h_flex()
-                            .px_2()
-                            .pb_2()
-                            .gap_0p5()
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("attach-image")
-                                    .p_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(style::panel_hover()))
-                                    .tooltip(|window, cx| Tooltip::new("Attach images (or paste with ⌘V)").build(window, cx))
-                                    .child(crate::icons::ui("plus", px(14.), style::muted()))
-                                    .on_click(cx.listener(|this, _, window, cx| this.pick_images(window, cx))),
-                            )
-                            .children(controls)
-                            .child(
-                                div()
-                                    .id("detail-level")
-                                    .p_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(style::panel_hover()))
-                                    .tooltip(move |window, cx| Tooltip::new(detail_tip.clone()).build(window, cx))
-                                    .child(crate::icons::ui(
-                                        match self.detail {
-                                            Detail::Normal => "eye-off",
-                                            Detail::Thinking => "eye",
-                                            Detail::Verbose => "scan-eye",
-                                        },
-                                        px(14.),
-                                        if self.detail == Detail::Normal { style::faint() } else { style::accent() },
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.detail = this.detail.next();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(div().flex_1())
-                            .when_some(self.context_meter(cx), |d, m| d.child(m))
-                            .child(
-                                div()
-                                    .id("chat-send")
-                                    .ml_1()
-                                    .size(px(28.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .map(|d| {
-                                        if running && !has_text {
-                                            d.bg(style::text())
-                                                .tooltip(|window, cx| Tooltip::new("Stop (Esc)").build(window, cx))
-                                                .child(div().size(px(9.)).rounded_sm().bg(style::bg()))
-                                                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                                        } else {
-                                            d.when(has_text, |d| d.bg(style::accent()))
-                                                .when(!has_text, |d| d.bg(style::panel_hover()))
-                                                .tooltip(move |window, cx| {
-                                                    Tooltip::new(if running { "Queue message (sent when the agent finishes)" } else { "Send (Enter)" }).build(window, cx)
-                                                })
-                                                .child(crate::icons::ui("arrow-up", px(15.), if has_text { style::bg() } else { style::faint() }))
-                                                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-                                        }
-                                    }),
-                            ),
-                    ),
-            );
+            .child(self.message_box(cx))
+            .child(self.box_footer(cx));
 
         let prompt_list = self.prompt_list.then(|| {
             let items: Vec<(usize, UserMsg)> = turns.iter().enumerate().filter_map(|(i, t)| t.user.clone().map(|u| (i, u))).collect();
@@ -3404,7 +3183,7 @@ impl Render for ChatView {
                                 .rounded_md()
                                 .cursor_pointer()
                                 .hover(|d| d.bg(style::panel_hover()))
-                                .child(div().w(px(28.)).flex_none().text_xs().text_color(style::accent()).child(format!("#{}", u.n)))
+                                .child(div().w(px(28.)).flex_none().text_xs().text_color(style::text()).child(format!("#{}", u.n)))
                                 .child(div().flex_1().min_w_0().truncate().text_sm().child(crate::lines::short(&u.text, 120)))
                                 .on_click(cx.listener(move |this, _, _, cx| this.go_to(i, cx)))
                         })),
@@ -3418,6 +3197,12 @@ impl Render for ChatView {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &PrevPrompt, _, cx| this.jump(-1, cx)))
             .on_action(cx.listener(|this, _: &NextPrompt, _, cx| this.jump(1, cx)))
+            .on_action(cx.listener(|this, _: &SteerNow, window, cx| {
+                // Sin turno en curso (o si el agente no lo acepta) es un envío normal.
+                if !this.steer_typed(window, cx) {
+                    this.send(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &TogglePromptList, _, cx| {
                 this.prompt_list = !this.prompt_list;
                 cx.notify();
@@ -3425,6 +3210,7 @@ impl Render for ChatView {
             .capture_key_down(cx.listener(Self::on_key))
             .bg(style::bg())
             .child(self.header(cx))
+            .child(self.place_line(cx))
             .when_some(self.relay.clone(), |d, relay| {
                 d.child(
                     h_flex()
@@ -3436,7 +3222,7 @@ impl Render for ChatView {
                         .border_b_1()
                         .border_color(style::border())
                         .bg(style::accent_alpha(0.05))
-                        .child(crate::icons::ui("arrow-left-right", px(12.), style::accent()))
+                        .child(crate::icons::ui("arrow-left-right", px(12.), style::text()))
                         .child(div().text_color(style::muted()).child(relay.text.clone()))
                         .child(div().flex_1())
                         .when(relay.auto, |d| d.child(div().text_color(style::faint()).child(format!("{} round{} left", relay.rounds_left, if relay.rounds_left == 1 { "" } else { "s" }))))
@@ -3479,7 +3265,7 @@ impl Render for ChatView {
                         .child(
                             div()
                                 .id("back-to-current")
-                                .text_color(style::accent())
+                                .text_color(style::text())
                                 .cursor_pointer()
                                 .child("Back to current")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -3489,7 +3275,6 @@ impl Render for ChatView {
                         ),
                 )
             })
-            .when_some(self.plan_panel(cx), |d, p| d.child(div().px_6().child(p)))
             .child(body)
             .when_some(queue, |d, q| d.child(div().px_6().child(q)))
             .when_some(suggestions, |d, s| d.child(div().px_6().child(s)))

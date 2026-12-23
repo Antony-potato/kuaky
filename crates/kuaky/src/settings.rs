@@ -370,6 +370,43 @@ impl SettingsView {
     }
 
     /// Cuántas sesiones puede abrir un agente con las herramientas de kuaky.
+    /// Qué hace un chat cuando se acaba el límite del plan.
+    fn auto_continue_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = !state::get(cx).settings.no_auto_continue;
+        let set = |on: bool| {
+            cx.listener(move |_, _: &ClickEvent, _, cx| {
+                state::update(cx, |s| s.settings.no_auto_continue = !on);
+                cx.notify();
+            })
+        };
+        let (wait, resume) = (set(false), set(true));
+        v_flex()
+            .gap_2()
+            .child(div().text_xs().text_color(style::muted()).child("WHEN THE USAGE LIMIT RUNS OUT"))
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded_lg()
+                    .bg(style::bg())
+                    .border_1()
+                    .border_color(style::border())
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(Self::choice(("auto-continue", 0usize), "Continue when it resets", on).on_click(resume))
+                            .child(Self::choice(("auto-continue", 1usize), "Wait for me", !on).on_click(wait)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(style::faint())
+                            .whitespace_normal()
+                            .child("The chat shows the time it will continue, and you can cancel it there. kuaky has to be open at that time."),
+                    ),
+            )
+    }
+
     fn session_limit_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let valid = parse_session_limit(&self.session_limit_input.read(cx).value()).is_some();
         v_flex()
@@ -727,7 +764,7 @@ impl Render for SettingsView {
                                             })
                                     })),
                             ))
-                            .when(self.section == Section::Agents, |d| d.child(self.session_limit_card(cx)))
+                            .when(self.section == Section::Agents, |d| d.child(self.auto_continue_card(cx)).child(self.session_limit_card(cx)))
                             .when(self.section == Section::Appearance, |d| d.child(self.appearance_section(cx)))
                             .when(self.section == Section::Panel, |d| d.child(self.panels_section(cx)))
                             .when(self.section == Section::Pulls, |d| d.child(self.merge_section(cx)))

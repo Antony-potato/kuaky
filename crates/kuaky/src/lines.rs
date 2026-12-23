@@ -343,6 +343,16 @@ impl LineStore {
         self.save();
     }
 
+    /// La sesión sigue con otro agente, en el mismo chat.
+    pub fn set_agent(&mut self, uid: &str, harness: &str, label: &str, conversation: Option<String>) {
+        for s in self.lines.iter_mut().flat_map(|l| l.sessions.iter_mut()).filter(|s| s.uid == uid) {
+            s.harness = harness.to_string();
+            s.label = label.to_string();
+            s.conversation = conversation.clone();
+        }
+        self.save();
+    }
+
     pub fn set_conversation(&mut self, uid: &str, conversation: &str) {
         let mut changed = false;
         for line in &mut self.lines {
