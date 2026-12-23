@@ -62,6 +62,7 @@ impl Section {
 }
 
 pub struct SettingsView {
+    focus: FocusHandle,
     section: Section,
     agents: Vec<AgentRowState>,
     detected: HashMap<Harness, PathBuf>,
@@ -79,6 +80,11 @@ pub struct SettingsView {
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
 impl SettingsView {
+    /// Con el teclado aquí, Esc cierra Ajustes y lo que se escribe no cae en el chat de atrás.
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus, cx);
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let saved = state::get(cx).settings.clone();
         let mut subs = Vec::new();
@@ -144,6 +150,7 @@ impl SettingsView {
         }));
 
         let this = Self {
+            focus: cx.focus_handle(),
             section: if std::env::var_os("KUAKY_DEMO_APPEARANCE").is_some() { Section::Appearance } else { Section::Agents },
             agents,
             detected: HashMap::new(),
@@ -649,6 +656,7 @@ impl Render for SettingsView {
             .bg(style::panel())
             .shadow_lg()
             .overflow_hidden()
+            .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key))
             .child(
                 h_flex()

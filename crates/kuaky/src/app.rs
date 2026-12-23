@@ -162,7 +162,9 @@ impl KuakyApp {
         // Al cerrarse algo que tenía el teclado (buscar archivo, renombrar…) nadie se quedaba
         // con él y los atajos dejaban de servir hasta hacer clic.
         let lost = cx.on_focus_lost(window, |this, window, cx| {
-            if !this.settings.is_some() && this.palette.is_none() {
+            if let Some(settings) = this.settings.as_ref() {
+                settings.update(cx, |s, cx| s.focus(window, cx));
+            } else if this.palette.is_none() {
                 this.focus_project(window, cx);
             }
         });
@@ -451,6 +453,7 @@ impl KuakyApp {
             }
         });
         self._subscriptions.push(sub);
+        view.update(cx, |s, cx| s.focus(window, cx));
         self.settings.open(view);
         cx.notify();
     }
