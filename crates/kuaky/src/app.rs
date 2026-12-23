@@ -159,6 +159,13 @@ impl KuakyApp {
         });
         // Con el modo "system", el tema sigue al claro/oscuro del sistema operativo.
         let appearance = cx.observe_window_appearance(window, |_, window, cx| crate::theme::apply(Some(window), cx));
+        // Al cerrarse algo que tenía el teclado (buscar archivo, renombrar…) nadie se quedaba
+        // con él y los atajos dejaban de servir hasta hacer clic.
+        let lost = cx.on_focus_lost(window, |this, window, cx| {
+            if !this.settings.is_some() && this.palette.is_none() {
+                this.focus_project(window, cx);
+            }
+        });
         let mut this = Self {
             home,
             projects: Vec::new(),
@@ -167,7 +174,7 @@ impl KuakyApp {
             settings: Default::default(),
             palette: None,
             memory: None,
-            _subscriptions: vec![sub, obs, appearance],
+            _subscriptions: vec![sub, obs, appearance, lost],
         };
         this.watch_memory(cx);
         this.watch_tools(window, cx);
@@ -453,9 +460,7 @@ impl KuakyApp {
         if !self.settings.close() {
             return;
         }
-        if let Some(project) = self.current().cloned() {
-            project.update(cx, |p, cx| p.focus_active(window, cx));
-        }
+        self.focus_project(window, cx);
         cx.notify();
     }
 
@@ -503,10 +508,14 @@ impl KuakyApp {
         if self.palette.take().is_none() {
             return;
         }
+        self.focus_project(window, cx);
+        cx.notify();
+    }
+
+    fn focus_project(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(project) = self.current().cloned() {
             project.update(cx, |p, cx| p.focus_active(window, cx));
         }
-        cx.notify();
     }
 
     fn run_palette(&mut self, run: Run, window: &mut Window, cx: &mut Context<Self>) {
