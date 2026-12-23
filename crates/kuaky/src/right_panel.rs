@@ -26,6 +26,8 @@ pub(super) const CHAT_MIN: f32 = 320.;
 /// Alto de la terminal abierta, con sus pestañas, y hasta dónde baja si no cabe.
 const TERMINAL: f32 = 280.;
 const TERMINAL_MIN: f32 = 110.;
+/// Aire debajo de una sección abierta.
+const PAD: f32 = 6.;
 /// Lo menos que se ve de la otra sección cuando la terminal también está abierta.
 const BESIDE_TERMINAL: f32 = 48.;
 /// Las filas van en grupos separados por una línea fina.
@@ -40,8 +42,8 @@ const GROUPS: [&[SidePanel]; 4] = [
 pub(super) struct RightColumn {
     /// Vacías que se piden desde ⌘K: se enseñan aunque no tengan nada.
     asked: Vec<SidePanel>,
-    /// Desplazamiento del contenido abierto.
-    scroll: ScrollHandle,
+    /// Desplazamiento de cada sección (la que se cierra lo conserva mientras se recoge).
+    scrolls: HashMap<SidePanel, ScrollHandle>,
     /// El repo tiene workflows (se mira una vez: se pinta en cada cuadro).
     workflows: bool,
 }
@@ -50,7 +52,7 @@ impl RightColumn {
     pub(super) fn new(root: &Path) -> Self {
         Self {
             asked: Vec::new(),
-            scroll: ScrollHandle::new(),
+            scrolls: SidePanel::ALL.into_iter().map(|p| (p, ScrollHandle::new())).collect(),
             workflows: root.join(".github").join("workflows").is_dir(),
         }
     }
@@ -194,8 +196,8 @@ impl ProjectView {
             state::update(cx, |s| s.right_folded = Some(false));
         }
         if self.is_section_open(p, cx) != open {
-            if p != SidePanel::Terminals {
-                self.right.scroll = ScrollHandle::new();
+            if open {
+                self.right.scrolls.insert(p, ScrollHandle::new());
             }
             state::update(cx, |s| s.right_open = Some(with_section(s.right_open.as_deref().unwrap_or_default(), p, open)));
         }
@@ -203,6 +205,16 @@ impl ProjectView {
             self.load_section(p, cx);
         }
         cx.notify();
+    }
+
+    #[cfg(feature = "screenshot")]
+    pub(super) fn demo_fold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fold_right_column(!self.right_folded(cx), window, cx);
+    }
+
+    #[cfg(feature = "screenshot")]
+    pub(super) fn demo_section(&mut self, p: SidePanel, open: bool, cx: &mut Context<Self>) {
+        self.set_section_open(p, open, cx);
     }
 
     /// Enseña una sección desde fuera (⌘K, un clic en los cambios del chat).
@@ -272,11 +284,11 @@ impl ProjectView {
         GROUPS.iter().map(|group| group.iter().copied().filter(applies).collect()).collect()
     }
 
-    pub(super) fn right_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn right_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut rows = vec![self.folder_row(cx).into_any_element()];
         rows.extend(self.open_docs_row(cx));
         for (g, shown) in self.shown_groups(cx).into_iter().enumerate() {
-            let mut group: Vec<AnyElement> = shown.into_iter().map(|p| self.right_section(p, cx)).collect();
+            let mut group: Vec<AnyElement> = shown.into_iter().map(|p| self.right_section(p, window, cx)).collect();
             if g == 0 {
                 group.extend(self.context_row(cx));
             }
@@ -538,11 +550,13 @@ impl ProjectView {
         cx.notify();
     }
 
-    fn right_section(&self, p: SidePanel, cx: &mut Context<Self>) -> AnyElement {
+    fn right_section(&self, p: SidePanel, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let key = p.key();
         let group: SharedString = format!("section-{key}").into();
         let empty = self.is_empty_section(p);
-        let open = self.is_section_open(p, cx) && !empty;
+        // Solo se anima abrirla o cerrarla; que se quede sin contenido la pliega de una vez.
+        let at = motion::stage(SharedString::from(format!("section-{key}")), self.is_section_open(p, cx), motion::PUSH, window, cx);
+        let open = at.open && !empty;
         let header = Self::list_row(group.clone(), p.icon())
             .group(group.clone())
             .when(!empty || p == SidePanel::Terminals, |d| d.cursor_pointer().hover(|d| d.bg(style::panel_hover())))
@@ -561,45 +575,58 @@ impl ProjectView {
                     this.set_section_open(p, !open, cx);
                 }
             }));
-        if !open {
+        if !at.shown() || empty {
             return header.into_any_element();
         }
-        let scroll = self.right.scroll.clone();
-        let body = div().relative().flex().flex_col().min_h_0();
+        // Mientras se abre o se cierra mide solo una parte de su alto; lo de adentro ya está
+        // en su sitio, así no se vuelve a acomodar en cada cuadro.
+        let part = |full: f32| px(full * at.t);
+        let scroll = self.right.scrolls[&p].clone();
+        let body = div().relative().flex().flex_col().min_h_0().opacity(at.t).when(at.moving, |d| d.overflow_hidden());
         let body = match p {
-            SidePanel::Terminals => body.flex_1().child(self.section_body(p, cx)),
+            SidePanel::Terminals => {
+                // La terminal no cambia de alto a medias: partiría sus renglones.
+                let content = div().flex().flex_col().min_h_0().map(|d| if at.moving { d.flex_none().h(px(TERMINAL - PAD)) } else { d.flex_1() });
+                body.flex_1().child(content.child(self.section_body(p, cx)))
+            }
             // Su lista solo pinta lo que se ve: necesita un alto, el de todas sus filas.
             SidePanel::Graph => {
                 let (height, list) = self.graph.read(cx).content();
-                body.h(px(height + 33.)).pl_3().child(self.section_body(p, cx)).child(more_below(&list, style::panel()))
+                body.h(part(height + 33.))
+                    .pl_3()
+                    .child(self.section_body(p, cx))
+                    .when(!at.moving, |d| d.child(more_below(&list, style::panel())))
             }
-            _ => body
-                .child(
-                    div()
-                        .id(SharedString::from(format!("section-body-{key}")))
-                        .min_h_0()
-                        .pl_3()
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll)
-                        .child(self.section_body(p, cx)),
-                )
-                .child(more_below(&scroll, style::panel())),
+            _ => {
+                let full = f32::from(scroll.bounds().size.height + scroll.max_offset().y);
+                body.when(at.moving, |d| d.max_h(part(full)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("section-body-{key}")))
+                            .min_h_0()
+                            .pl_3()
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .child(self.section_body(p, cx)),
+                    )
+                    .when(!at.moving, |d| d.child(more_below(&scroll, style::panel())))
+            }
         };
         let beside = self.is_section_open(SidePanel::Terminals, cx) && !self.right_terminals.is_empty();
         v_flex()
-            .pb_1p5()
+            .pb(part(PAD))
             .map(|mut d| match p {
-                SidePanel::Terminals => d.h(px(ROW + TERMINAL)).min_h(px(ROW + TERMINAL_MIN)),
+                SidePanel::Terminals => d.h(px(ROW) + part(TERMINAL)).min_h(px(ROW) + part(TERMINAL_MIN)),
                 _ => {
                     // Si no caben las dos, la terminal también cede, pero menos.
                     d.style().flex_shrink = Some(3.);
                     // Encima de los commits va una línea con el botón de recargar.
                     let top = if p == SidePanel::Graph { 33. } else { 0. };
-                    d.min_h(px(if beside { ROW + top + BESIDE_TERMINAL } else { ROW }))
+                    d.min_h(if beside { px(ROW) + part(top + BESIDE_TERMINAL) } else { px(ROW) })
                 }
             })
             .child(header)
-            .child(crate::motion::fade_in(body, SharedString::from(format!("section-in-{key}")), crate::motion::FAST))
+            .child(body.children(at.shield()))
             .into_any_element()
     }
 

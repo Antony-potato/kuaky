@@ -283,7 +283,7 @@ impl ProjectView {
     pub(super) fn open_compare_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10).placeholder("What should they all do?"));
         input.update(cx, |s, cx| s.focus(window, cx));
-        self.compare_modal = Some(CompareModal {
+        self.compare_modal.open(CompareModal {
             input,
             picked: Vec::new(),
             busy: false,
@@ -292,11 +292,20 @@ impl ProjectView {
         cx.notify();
     }
 
+    /// Mientras crea las copias no se puede cancelar.
+    fn cancel_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compare_modal.as_ref().is_some_and(|m| !m.busy) {
+            self.compare_modal.close();
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
     /// Crea las copias en segundo plano y le manda la tarea a cada uno.
     fn start_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = self.repo.clone() else { return };
         let dir = state::get(cx).settings.resolved_worktrees_dir();
-        let Some(modal) = &mut self.compare_modal else { return };
+        let Some(modal) = self.compare_modal.as_mut() else { return };
         let task = modal.input.read(cx).value().trim().to_string();
         if modal.busy || modal.picked.len() < 2 || task.is_empty() {
             return;
@@ -334,11 +343,11 @@ impl ProjectView {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match made {
                 Ok(made) => {
-                    this.compare_modal = None;
+                    this.compare_modal.close();
                     this.launch_comparison(task, made, window, cx);
                 }
                 Err(err) => {
-                    if let Some(m) = &mut this.compare_modal {
+                    if let Some(m) = this.compare_modal.as_mut() {
                         m.busy = false;
                         m.error = Some(err);
                     }
@@ -418,7 +427,7 @@ impl ProjectView {
         self.sync_chats(cx);
     }
 
-    pub(super) fn compare_overlay(&self, modal: &CompareModal, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn compare_overlay(&self, modal: &CompareModal, at: Stage, cx: &mut Context<Self>) -> impl IntoElement {
         let known = state::get(cx).settings.known_models.clone();
         let agents: Vec<Harness> = self.chat_targets(cx).into_iter().map(|a| a.harness).collect();
         let total = modal.picked.len();
@@ -480,10 +489,11 @@ impl ProjectView {
             .items_center()
             .justify_center()
             .occlude()
-            .bg(style::soft(style::bg(), 0.55))
+            .bg(style::soft(style::bg(), 0.55 * at.t))
             .child(
                 v_flex()
                     .id("compare-box")
+                    .map(|d| at.rise(d))
                     .w(px(620.))
                     .max_h(relative(0.86))
                     .p_4()
@@ -493,18 +503,16 @@ impl ProjectView {
                     .border_color(style::border())
                     .bg(style::panel())
                     .shadow_lg()
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                         // Con algo escrito no se cierra por un clic afuera.
-                        if this.compare_modal.as_ref().is_some_and(|m| !m.busy && m.input.read(cx).value().trim().is_empty()) {
-                            this.compare_modal = None;
-                            cx.notify();
+                        if this.compare_modal.as_ref().is_some_and(|m| m.input.read(cx).value().trim().is_empty()) {
+                            this.cancel_compare(window, cx);
                         }
                     }))
-                    .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         if ev.keystroke.key == "escape" && this.compare_modal.as_ref().is_some_and(|m| !m.busy) {
                             cx.stop_propagation();
-                            this.compare_modal = None;
-                            cx.notify();
+                            this.cancel_compare(window, cx);
                         }
                     }))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Compare models on one task"))
@@ -530,12 +538,7 @@ impl ProjectView {
                                     .cursor_pointer()
                                     .hover(|d| d.bg(style::panel_hover()))
                                     .child("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.compare_modal.as_ref().is_some_and(|m| !m.busy) {
-                                            this.compare_modal = None;
-                                            cx.notify();
-                                        }
-                                    })),
+                                    .on_click(cx.listener(|this, _, window, cx| this.cancel_compare(window, cx))),
                             )
                             .child(
                                 div()
@@ -559,7 +562,7 @@ impl ProjectView {
     pub(super) fn demo_compare(&mut self, start: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.open_compare_modal(window, cx);
         let agents: Vec<Harness> = self.chat_targets(cx).into_iter().map(|a| a.harness).take(3).collect();
-        if let Some(m) = &mut self.compare_modal {
+        if let Some(m) = self.compare_modal.as_mut() {
             m.picked = agents.into_iter().map(|h| (h, None)).collect();
             m.input.clone().update(cx, |s, cx| s.set_value("[quick] Add a cache to the product search and test it", window, cx));
         }

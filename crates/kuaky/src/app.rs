@@ -2,6 +2,7 @@
 
 use crate::home::{HomeEvent, HomeView, tilde};
 use crate::icons;
+use crate::motion::Held;
 use crate::palette::{Entry, Group, Icon, Palette, PaletteEvent, Run};
 use crate::project::{OpenBrowser, ProjectView, SearchProject};
 use crate::settings::{SettingsEvent, SettingsView};
@@ -128,7 +129,7 @@ pub struct KuakyApp {
     active: Option<usize>,
     /// Observer of each open project (same order as `projects`).
     project_subs: Vec<Subscription>,
-    settings: Option<Entity<SettingsView>>,
+    settings: Held<Entity<SettingsView>>,
     /// Buscador ⌘K abierto.
     palette: Option<(Entity<Palette>, Subscription)>,
     /// Memoria de kuaky y sus agentes (se mide cada 5 s).
@@ -163,7 +164,7 @@ impl KuakyApp {
             projects: Vec::new(),
             active: None,
             project_subs: Vec::new(),
-            settings: None,
+            settings: Default::default(),
             palette: None,
             memory: None,
             _subscriptions: vec![sub, obs, appearance],
@@ -217,9 +218,55 @@ impl KuakyApp {
             if std::env::var("KUAKY_DEMO_SETTINGS").is_ok() {
                 this.toggle_settings(window, cx);
             }
-            Self::schedule_screenshot(window, cx);
+            match std::env::var("KUAKY_DEMO_MOTION") {
+                Ok(steps) => Self::schedule_motion(steps, window, cx),
+                Err(_) => Self::schedule_screenshot(window, cx),
+            }
         }
         this
+    }
+
+    /// `KUAKY_DEMO_MOTION=bar,doc,close` hace cada cosa y guarda en la carpeta `KUAKY_SCREENSHOT`
+    /// los cuadros de su animación; con `KUAKY_DEMO_SLOW=10` hay tiempo de tomarlos. `+` después
+    /// de un paso toma solo sus primeros cuadros: el siguiente lo interrumpe.
+    #[cfg(feature = "screenshot")]
+    fn schedule_motion(steps: String, window: &mut Window, cx: &mut Context<Self>) {
+        const FRAMES: u32 = 10;
+        let Some(dir) = std::env::var_os("KUAKY_SCREENSHOT").map(PathBuf::from) else { return };
+        let slow: u32 = std::env::var("KUAKY_DEMO_SLOW").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let every = crate::motion::NORMAL * slow / FRAMES;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(7)).await;
+            let mut shots = Vec::new();
+            for (n, step) in steps.split(',').enumerate() {
+                let (step, frames) = step.strip_suffix('+').map_or((step, FRAMES + 2), |s| (s, 3));
+                this.update_in(cx, |this, window, cx| match step {
+                    "settings" => this.toggle_settings(window, cx),
+                    "palette" => this.toggle_palette(window, cx),
+                    _ => {
+                        if let Some(p) = this.current().cloned() {
+                            p.update(cx, |p, cx| p.demo_motion(step, window, cx));
+                        }
+                    }
+                })
+                .ok();
+                for f in 0..frames {
+                    let shot = cx.update(|window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                        window.render_to_image()
+                    });
+                    if let Ok(Ok(img)) = shot {
+                        shots.push((dir.join(format!("{n:02}-{step}-{f:02}.png")), img));
+                    }
+                    cx.background_executor().timer(every).await;
+                }
+            }
+            let save = move || shots.into_iter().for_each(|(path, img)| drop(img.save(path)));
+            cx.background_executor().spawn(async move { save() }).await;
+            cx.update(|_, cx| cx.quit()).ok();
+        })
+        .detach();
     }
 
     /// `KUAKY_SCREENSHOT=path.png` saves a window capture after a few seconds
@@ -383,16 +430,13 @@ impl KuakyApp {
     }
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.take().is_some() {
-            cx.notify();
+        if self.settings.is_some() {
+            self.close_settings(window, cx);
             return;
         }
         let view = cx.new(|cx| SettingsView::new(window, cx));
-        let sub = cx.subscribe(&view, |this, _, ev: &SettingsEvent, cx| match ev {
-            SettingsEvent::Close => {
-                this.settings = None;
-                cx.notify();
-            }
+        let sub = cx.subscribe_in(&view, window, |this, _, ev: &SettingsEvent, window, cx| match ev {
+            SettingsEvent::Close => this.close_settings(window, cx),
             SettingsEvent::Changed => {
                 for project in &this.projects {
                     project.update(cx, |p, cx| p.on_settings_changed(cx));
@@ -400,7 +444,18 @@ impl KuakyApp {
             }
         });
         self._subscriptions.push(sub);
-        self.settings = Some(view);
+        self.settings.open(view);
+        cx.notify();
+    }
+
+    /// El teclado vuelve enseguida a donde estaba, aunque Ajustes todavía vaya saliendo.
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.close() {
+            return;
+        }
+        if let Some(project) = self.current().cloned() {
+            project.update(cx, |p, cx| p.focus_active(window, cx));
+        }
         cx.notify();
     }
 
@@ -853,6 +908,7 @@ fn project_name(root: &std::path::Path) -> String {
 
 impl Render for KuakyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = self.settings.stage("settings", window, cx);
         div()
             .size_full()
             .relative()
@@ -885,7 +941,7 @@ impl Render for KuakyApp {
                 SharedString::from(format!("view-{:?}", self.active)),
                 crate::motion::FAST,
             ))
-            .when_some(self.settings.clone(), |d, view| {
+            .when_some(self.settings.seen().cloned(), |d, view| {
                 d.child(
                     div()
                         .id("settings-overlay")
@@ -897,13 +953,10 @@ impl Render for KuakyApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(style::soft(style::bg(), 0.6))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings = None;
-                            cx.notify();
-                        }))
-                        .child(div().id("settings-box").on_click(|_, _, cx| cx.stop_propagation()).child(view))
-                        .with_animation("settings-in", crate::motion::once(crate::motion::FAST), |d, t| d.opacity(t)),
+                        .bg(style::soft(style::bg(), 0.6 * settings.t))
+                        .on_click(cx.listener(|this, _, window, cx| this.close_settings(window, cx)))
+                        .child(settings.rise(div().id("settings-box").on_click(|_, _, cx| cx.stop_propagation()).child(view)))
+                        .children(settings.shield()),
                 )
             })
             .when_some(self.palette.as_ref().map(|(p, _)| p.clone()), |d, view| {
@@ -919,11 +972,11 @@ impl Render for KuakyApp {
                         .pt(px(96.))
                         .bg(style::soft(style::bg(), 0.55))
                         .on_click(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
-                        .child(div().id("palette-box").on_click(|_, _, cx| cx.stop_propagation()).child(view))
-                        .with_animation("palette-in", crate::motion::once(crate::motion::FAST), |d, t| d.opacity(t)),
+                        // Sin animación: se abre con el teclado muchas veces al día.
+                        .child(div().id("palette-box").on_click(|_, _, cx| cx.stop_propagation()).child(view)),
                 )
             })
-            .when(self.settings.is_some() || self.palette.is_some(), |d| {
+            .when(settings.shown() || self.palette.is_some(), |d| {
                 crate::webview::cover();
                 d
             })

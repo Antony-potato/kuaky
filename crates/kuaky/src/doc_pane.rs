@@ -130,8 +130,8 @@ impl ProjectView {
         }
     }
 
-    pub(super) fn doc_pane(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
-        let tab = &self.tabs[i];
+    /// `tab` puede ser una que ya se cerró y va saliendo.
+    pub(super) fn doc_pane(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
         // Un PR mide lo que su contenido; un archivo o un lienzo usan todo el alto.
         let fits = matches!(tab.kind, TabKind::Pr(_));
         let content = v_flex().min_h_0().when(!fits, |d| d.flex_1()).child(Self::tab_view(&tab.kind));
@@ -152,23 +152,25 @@ impl ProjectView {
                     .border_color(style::border())
                     .bg(style::panel())
                     .shadow_md()
-                    .child(self.doc_header(i, cx))
-                    .when(self.docs_menu, |d| d.child(self.docs_list(i, cx)))
+                    .child(self.doc_header(tab, cx))
+                    .child(motion::Unroll::new("docs-menu", self.docs_menu.then(|| {
+                        let shown = tab.id;
+                        motion::body(cx, move |this, cx| this.docs_list(shown, cx))
+                    })))
                     .child(tab_in(tab, content)),
             )
             .into_any_element()
     }
 
     /// Qué es, para cambiar a otro abierto, y a la derecha lo que se puede hacer con él.
-    fn doc_header(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab = &self.tabs[i];
+    fn doc_header(&self, tab: &Tab, cx: &mut Context<Self>) -> impl IntoElement {
         let doc = self.doc_label(tab, cx);
         let id = tab.id;
         let actions = match &tab.kind {
             TabKind::Pr(v) => v.clone().update(cx, |v, cx| v.actions(cx)),
             _ => Vec::new(),
         };
-        let others = self.tabs.iter().filter(|t| !is_session(&t.kind)).count() - 1;
+        let others = self.tabs.iter().filter(|t| !is_session(&t.kind) && t.id != id).count();
         h_flex()
             .flex_none()
             .h(px(38.))
@@ -221,7 +223,7 @@ impl ProjectView {
     }
 
     /// Los documentos abiertos, debajo del nombre (empuja el contenido: no tapa un lienzo).
-    fn docs_list(&self, shown: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn docs_list(&self, shown: usize, cx: &mut Context<Self>) -> AnyElement {
         let row = |id: SharedString, icon: &'static str, color: Rgba| {
             h_flex()
                 .id(id)
@@ -237,14 +239,13 @@ impl ProjectView {
         let docs: Vec<AnyElement> = self
             .tabs
             .iter()
-            .enumerate()
-            .filter(|(_, t)| !is_session(&t.kind))
-            .map(|(i, tab)| {
+            .filter(|t| !is_session(&t.kind))
+            .map(|tab| {
                 let (id, doc) = (tab.id, self.doc_label(tab, cx));
                 let group: SharedString = format!("doc-row-{id}").into();
                 row(group.clone(), doc.icon, doc.color)
                     .group(group.clone())
-                    .when(i == shown, |d| d.bg(style::panel_hover()))
+                    .when(id == shown, |d| d.bg(style::panel_hover()))
                     .child(div().flex_1().min_w_0().truncate().child(doc.title))
                     .when(doc.dirty, |d| d.child(div().flex_none().size(px(6.)).rounded_full().bg(style::text())))
                     .child(
@@ -288,6 +289,7 @@ impl ProjectView {
                         .on_click(cx.listener(|this, _, window, cx| this.hide_doc(window, cx))),
                 )
             })
+            .into_any_element()
     }
 
     /// El documento al que se vuelve cuando ninguno está a la vista.

@@ -68,7 +68,7 @@ impl ProjectView {
             self.notify("No agent for the organizer".into(), "Install one that works in chat, or show it in Settings → Agents.".into(), false, window, cx);
             return;
         }
-        self.board = None;
+        self.board.close();
         self.new_session_menu = false;
         if !self.organizer.shown {
             self.organizer.back = self.shown_session.take();

@@ -12,6 +12,7 @@ use crate::file_view::FileView;
 use crate::graph_view::{GraphEvent, GraphView};
 use crate::home::tilde;
 use crate::icons;
+use crate::motion::{self, Held, Menu, Stage};
 use crate::quick_open::{QuickOpen, QuickOpenEvent};
 use crate::search_view::{SearchEvent, SearchView};
 use crate::state::{self, SavedSession};
@@ -57,6 +58,8 @@ mod organizer;
 mod session_tree;
 #[path = "right_panel.rs"]
 mod right_panel;
+#[path = "rails.rs"]
+mod rails;
 #[path = "doc_pane.rs"]
 mod doc_pane;
 #[path = "mascot.rs"]
@@ -479,8 +482,8 @@ pub struct ProjectView {
     local_urls: Vec<String>,
     /// Artefacto con "Delete?" a la vista (el segundo clic lo borra).
     deleting: Option<String>,
-    rename_modal: Option<RenameSession>,
-    merge_modal: Option<MergeModal>,
+    rename_modal: Held<RenameSession>,
+    merge_modal: Held<MergeModal>,
     /// Terminal currently resolving merge conflicts via an agent.
     conflict_agent_view: Option<Entity<TerminalView>>,
     /// Shown after the conflict-resolution agent finishes so the user can approve & complete merge.
@@ -492,7 +495,7 @@ pub struct ProjectView {
     /// Claude Code task lists per session uid.
     task_watchers: HashMap<String, TaskWatcher>,
     /// Full-screen board (`None` = closed).
-    board: Option<metro::Board>,
+    board: Held<metro::Board>,
     /// Chats conectados (revisor ↔ autor).
     relays: Vec<metro::Relay>,
     /// Chat al que se está siguiendo (abre los archivos que toca su agente).
@@ -508,6 +511,7 @@ pub struct ProjectView {
     /// Columna derecha a la vista aunque haya un documento en su lugar.
     column_beside_doc: bool,
     center_split: Entity<ResizableState>,
+    rails: rails::Rails,
     /// Left sidebar folded into a thin rail.
     left_collapsed: bool,
     /// Barra plegada: el cursor está sobre la columna de íconos.
@@ -544,7 +548,7 @@ pub struct ProjectView {
     reports: HashMap<String, String>,
     watched_prs: std::collections::BTreeMap<u64, WatchedPr>,
     comparisons: Vec<Comparison>,
-    compare_modal: Option<compare::CompareModal>,
+    compare_modal: Held<compare::CompareModal>,
     /// Sesiones (uid) dadas por terminadas, y cuándo.
     settled: HashMap<String, i64>,
     /// Secciones plegables (pospuestas, terminadas) que el usuario abrió.
@@ -680,8 +684,8 @@ impl ProjectView {
             quick_open: None,
             local_urls: Vec::new(),
             deleting: None,
-            rename_modal: None,
-            merge_modal: None,
+            rename_modal: Default::default(),
+            merge_modal: Default::default(),
             conflict_agent_view: None,
             merge_approval_ready: false,
             layout,
@@ -692,7 +696,7 @@ impl ProjectView {
                 lines
             },
             task_watchers: HashMap::new(),
-            board: None,
+            board: Default::default(),
             relays: Vec::new(),
             following: None,
             shown_session: None,
@@ -702,6 +706,7 @@ impl ProjectView {
             column_beside_doc: false,
             mascot: Default::default(),
             center_split: cx.new(|_| ResizableState::default()),
+            rails: Default::default(),
             left_collapsed: state::get(cx).left_collapsed || (cfg!(feature = "screenshot") && std::env::var("KUAKY_DEMO_COLLAPSED").is_ok()),
             rail_hovered: false,
             left_peek: cfg!(feature = "screenshot") && std::env::var("KUAKY_DEMO_PEEK").is_ok(),
@@ -724,7 +729,7 @@ impl ProjectView {
             reports: HashMap::new(),
             watched_prs: saved.watched_prs.clone(),
             comparisons: saved.comparisons.clone(),
-            compare_modal: None,
+            compare_modal: Default::default(),
             settled: saved.settled.clone().into_iter().collect(),
             open_sections: Vec::new(),
             row_menu: None,
@@ -1008,28 +1013,37 @@ impl ProjectView {
             s.set_value(initial, window, cx);
             s
         });
-        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.confirm_rename(cx);
+                this.confirm_rename(window, cx);
             }
         });
         input.update(cx, |s, cx| s.focus(window, cx));
-        self.rename_modal = Some(RenameSession { tab_id, input, color, _sub: sub });
+        self.rename_modal.open(RenameSession { tab_id, input, color, _sub: sub });
         cx.notify();
     }
 
-    fn confirm_rename(&mut self, cx: &mut Context<Self>) {
-        let Some(modal) = self.rename_modal.take() else { return };
+    fn confirm_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.rename_modal.as_ref() else { return };
         let raw = modal.input.read(cx).value().trim().to_string();
         let name = (!raw.is_empty()).then_some(raw);
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == modal.tab_id) {
+        let (tab_id, color) = (modal.tab_id, modal.color);
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             if let TabKind::Terminal { custom_name, custom_color, .. } = &mut tab.kind {
                 *custom_name = name;
-                *custom_color = modal.color;
+                *custom_color = color;
             }
         }
         self.persist(cx);
-        cx.notify();
+        self.close_rename(window, cx);
+    }
+
+    /// El teclado vuelve enseguida al chat, aunque el diálogo todavía vaya saliendo.
+    fn close_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename_modal.close() {
+            self.focus_active(window, cx);
+            cx.notify();
+        }
     }
 
     fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1157,6 +1171,41 @@ impl ProjectView {
         .detach();
     }
 
+    /// Un paso de `KUAKY_DEMO_MOTION`: abre lo que esté cerrado, o al revés.
+    #[cfg(feature = "screenshot")]
+    pub fn demo_motion(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match step {
+            "bar" => self.toggle_sidebar(cx),
+            "peek" => self.left_peek = !self.left_peek,
+            "column" => self.toggle_right_column(cx),
+            "fold" => self.demo_fold(window, cx),
+            "doc" => self.open_file(self.root.join("README.md"), window, cx),
+            "hide" => self.hide_doc(window, cx),
+            "close" => self.close_tab(self.visible_doc().unwrap_or(usize::MAX), window, cx),
+            "new" => self.new_session_menu = !self.new_session_menu,
+            "filter" => self.session_filter_menu = !self.session_filter_menu,
+            "undo" => match self.undo.take() {
+                Some(_) => {}
+                None => self.offer_undo("Settled “Refactor auth”".into(), Vec::new(), cx),
+            },
+            "docs" => self.docs_menu = !self.docs_menu,
+            "row" if self.row_menu.is_some() => self.row_menu = None,
+            "row" => self.row_menu = self.tabs.first().map(|t| (t.id, triage::RowMenu::Actions)),
+            "terminals" if self.right_terminals.is_empty() => self.open_right_terminal(window, cx),
+            "board" if self.board.is_some() => drop(self.board.close()),
+            "board" => self.demo_map(true, window, cx),
+            "compare" if self.compare_modal.is_some() => drop(self.compare_modal.close()),
+            "compare" => self.open_compare_modal(window, cx),
+            _ => {
+                if let Some(p) = SidePanel::ALL.into_iter().find(|p| p.key() == step) {
+                    let open = !self.is_section_open(p, cx);
+                    self.demo_section(p, open, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// Demo state for development screenshots.
     #[cfg(feature = "screenshot")]
     pub fn demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1217,7 +1266,7 @@ impl ProjectView {
             }
         }
         if std::env::var("KUAKY_DEMO_MERGE_MODAL").is_ok() {
-            self.merge_modal = Some(MergeModal {
+            self.merge_modal.open(MergeModal {
                 branch: "kuaky/claude-1124".into(),
                 base: self.git.default_branch.clone().unwrap_or_else(|| "main".into()),
                 worktree: None,
@@ -2384,6 +2433,7 @@ impl ProjectView {
                 .unwrap_or(index.min(self.tabs.len() - 1));
             self.activate(next, window, cx);
         }
+        self.rails.closed(removed);
         cx.notify();
     }
 
@@ -2584,7 +2634,7 @@ impl ProjectView {
     fn open_merge_modal(&mut self, branch: String, worktree: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(repo) = self.repo.clone() else { return };
         let base = self.git.branch.clone().or_else(|| self.git.default_branch.clone()).unwrap_or_else(|| "main".into());
-        self.merge_modal = Some(MergeModal {
+        self.merge_modal.open(MergeModal {
             branch: branch.clone(),
             base: base.clone(),
             worktree,
@@ -2599,7 +2649,7 @@ impl ProjectView {
                 .spawn(async move { repo.preview_merge(&base, &branch).map_err(|e| format!("{e:#}")) })
                 .await;
             this.update(cx, |this, cx| {
-                if let Some(m) = &mut this.merge_modal {
+                if let Some(m) = this.merge_modal.as_mut() {
                     m.preview = Some(res);
                     cx.notify();
                 }
@@ -2627,19 +2677,19 @@ impl ProjectView {
                 .await;
             this.update_in(cx, |this, window, cx| match res {
                 Ok(MergeOutcome::Merged) => {
-                    this.merge_modal = None;
+                    this.merge_modal.close();
                     this.graph.update(cx, |g, cx| g.refresh(cx));
                     this.notify(format!("Merged {branch}"), "Branch merged cleanly.".into(), false, window, cx);
                     cx.notify();
                 }
                 Ok(MergeOutcome::Conflicts(files)) => {
-                    this.merge_modal = None;
+                    this.merge_modal.close();
                     this.git.is_merging = true;
                     this.open_conflicts(files, window, cx);
                     cx.notify();
                 }
                 Err(err) => {
-                    if let Some(m) = &mut this.merge_modal {
+                    if let Some(m) = this.merge_modal.as_mut() {
                         m.busy = false;
                         m.error = Some(err);
                     }
@@ -2669,12 +2719,12 @@ impl ProjectView {
                 .await;
             this.update(cx, |this, cx| match res {
                 Ok(()) => {
-                    this.merge_modal = None;
+                    this.merge_modal.close();
                     this.graph.update(cx, |g, cx| g.refresh(cx));
                     cx.notify();
                 }
                 Err(err) => {
-                    if let Some(m) = &mut this.merge_modal {
+                    if let Some(m) = this.merge_modal.as_mut() {
                         m.busy = false;
                         m.error = Some(err);
                     }
@@ -2895,35 +2945,6 @@ impl ProjectView {
             (Some(name), date) => format!("{} · {name}", date.label()),
             (None, date) => date.label(),
         };
-        let today = jiff::Zoned::now().date();
-        let item = |id: SharedString, text: String, target: DateFilter, cx: &mut Context<Self>| {
-            let selected = self.session_filter == target;
-            h_flex()
-                .id(id)
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .text_xs()
-                .cursor_pointer()
-                .text_color(if selected { style::text() } else { style::muted() })
-                .when(selected, |d| d.bg(style::panel_hover()))
-                .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-                .child(div().w(px(12.)).flex_none().when(selected, |d| d.child(icons::ui("check", px(11.), style::text()))))
-                .child(div().flex_1().min_w_0().truncate().child(text))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.session_filter = target.clone();
-                    this.session_filter_menu = false;
-                    this.session_filter_pick_day = false;
-                    this.left_peek = false;
-                    this.persist(cx);
-                    cx.notify();
-                }))
-                .into_any_element()
-        };
-        let day_selected = matches!(self.session_filter, DateFilter::Day(_));
-        let pick_open = self.session_filter_pick_day || day_selected;
         h_flex()
             .id("session-filter-btn")
             .relative()
@@ -2944,85 +2965,116 @@ impl ProjectView {
                 this.new_session_menu = false;
                 this.new_session_line = None;
                 this.session_filter_menu = !this.session_filter_menu && !this.session_filter_menu_just_closed();
-                if !this.session_filter_menu {
+                if this.session_filter_menu {
+                    // Al abrir y no al cerrar: si no, el menú encogería mientras sale.
                     this.session_filter_pick_day = false;
                 }
                 cx.notify();
             }))
-            .when(open, |d| {
-                let days = DateFilter::last_14_days(today);
-                d.child(
-                    deferred(
-                        div().absolute().top_full().left_0().mt_1().child(
-                            v_flex()
-                                .id("session-filter-menu")
-                                .occlude()
-                                .w(px(196.))
-                                .p_1()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(style::border())
-                                .bg(style::panel())
-                                .shadow_lg()
-                                .text_color(style::text())
-                                .child(self.group_by_items(cx))
-                                .child(div().my_1().h(px(1.)).bg(style::border()))
-                                .child(item("sf-all".into(), "All".into(), DateFilter::All, cx))
-                                .child(item("sf-today".into(), "Today".into(), DateFilter::Today, cx))
-                                .child(item("sf-yesterday".into(), "Yesterday".into(), DateFilter::Yesterday, cx))
-                                .child(item("sf-week".into(), "This week".into(), DateFilter::ThisWeek, cx))
-                                .child(
-                                    h_flex()
-                                        .id("sf-pick-day")
-                                        .gap_2()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .text_color(if day_selected { style::text() } else { style::muted() })
-                                        .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-                                        .child(
-                                            div()
-                                                .w(px(12.))
-                                                .flex_none()
-                                                .child(icons::ui(if pick_open { "chevron-down" } else { "chevron-right" }, px(11.), style::faint())),
-                                        )
-                                        .child("Pick a day…")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.session_filter_pick_day = !this.session_filter_pick_day;
-                                            cx.notify();
-                                        })),
-                                )
-                                .when(pick_open, |d| {
-                                    d.child(
-                                        div()
-                                            .id("sf-days-list")
-                                            .max_h(px(210.))
-                                            .overflow_y_scroll()
-                                            .pl_3()
-                                            .child(v_flex().children(days.into_iter().map(|(ymd, text)| {
-                                                item(SharedString::from(format!("sf-day-{ymd}")), text, DateFilter::Day(ymd), cx)
-                                            }))),
-                                    )
-                                })
-                                .child(div().my_1().h(px(1.)).bg(style::border()))
-                                .child(item("sf-inactive".into(), "No activity today".into(), DateFilter::NoActivityToday, cx))
-                                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                    if this.session_filter_menu {
-                                        this.session_filter_menu = false;
-                                        this.session_filter_pick_day = false;
-                                        this.session_filter_closed = Some(Instant::now());
-                                        this.left_peek = false;
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
+            .child(
+                Menu::new(
+                    "session-filter-menu",
+                    div().top_full().left_0().mt_1(),
+                    open.then(|| motion::body(cx, |this, cx| this.session_filter_popup(cx))),
+                )
+                .over_web(),
+            )
+            .into_any_element()
+    }
+
+    fn session_filter_popup(&self, cx: &mut Context<Self>) -> AnyElement {
+        let today = jiff::Zoned::now().date();
+        let item = |id: SharedString, text: String, target: DateFilter, cx: &mut Context<Self>| {
+            let selected = self.session_filter == target;
+            h_flex()
+                .id(id)
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .cursor_pointer()
+                .text_color(if selected { style::text() } else { style::muted() })
+                .when(selected, |d| d.bg(style::panel_hover()))
+                .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
+                .child(div().w(px(12.)).flex_none().when(selected, |d| d.child(icons::ui("check", px(11.), style::text()))))
+                .child(div().flex_1().min_w_0().truncate().child(text))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.session_filter = target.clone();
+                    this.session_filter_menu = false;
+                    this.left_peek = false;
+                    this.persist(cx);
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+        let day_selected = matches!(self.session_filter, DateFilter::Day(_));
+        let pick_open = self.session_filter_pick_day || day_selected;
+        let days = DateFilter::last_14_days(today);
+        v_flex()
+            .id("session-filter-menu")
+            .occlude()
+            .w(px(196.))
+            .p_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(style::border())
+            .bg(style::panel())
+            .shadow_lg()
+            .text_color(style::text())
+            .child(self.group_by_items(cx))
+            .child(div().my_1().h(px(1.)).bg(style::border()))
+            .child(item("sf-all".into(), "All".into(), DateFilter::All, cx))
+            .child(item("sf-today".into(), "Today".into(), DateFilter::Today, cx))
+            .child(item("sf-yesterday".into(), "Yesterday".into(), DateFilter::Yesterday, cx))
+            .child(item("sf-week".into(), "This week".into(), DateFilter::ThisWeek, cx))
+            .child(
+                h_flex()
+                    .id("sf-pick-day")
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(if day_selected { style::text() } else { style::muted() })
+                    .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .flex_none()
+                            .child(icons::ui(if pick_open { "chevron-down" } else { "chevron-right" }, px(11.), style::faint())),
                     )
-                    .with_priority(1),
+                    .child("Pick a day…")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.session_filter_pick_day = !this.session_filter_pick_day;
+                        cx.notify();
+                    })),
+            )
+            .when(pick_open, |d| {
+                d.child(
+                    div()
+                        .id("sf-days-list")
+                        .max_h(px(210.))
+                        .overflow_y_scroll()
+                        .pl_3()
+                        .child(v_flex().children(days.into_iter().map(|(ymd, text)| {
+                            item(SharedString::from(format!("sf-day-{ymd}")), text, DateFilter::Day(ymd), cx)
+                        }))),
                 )
             })
+            .child(div().my_1().h(px(1.)).bg(style::border()))
+            .child(item("sf-inactive".into(), "No activity today".into(), DateFilter::NoActivityToday, cx))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.session_filter_menu {
+                    this.session_filter_menu = false;
+                    this.session_filter_closed = Some(Instant::now());
+                    this.left_peek = false;
+                    cx.notify();
+                }
+            }))
             .into_any_element()
     }
 
@@ -3188,9 +3240,14 @@ impl ProjectView {
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| this.open_row_menu(tab_id, triage::RowMenu::Actions, window, cx)),
             )
-            .when_some(menu, |d, menu| {
-                d.child(deferred(div().absolute().top(px(28.)).right_0().child(self.row_menu_popup(tab_id, &info, menu, cx))).with_priority(1))
-            })
+            .child(
+                Menu::new(
+                    "row-menu",
+                    div().top(px(28.)).right_0(),
+                    menu.map(|menu| motion::body(cx, move |this, cx| this.row_menu_of(tab_id, menu, cx))),
+                )
+                .over_web(),
+            )
             .into_any_element();
         let row = self.with_subagents(row, i, tab, last, more, cx);
         // Al cambiar de grupo entra con un fundido corto en su sitio nuevo.
@@ -3329,7 +3386,6 @@ impl ProjectView {
         if collapsed {
             self.new_session_menu = false;
             self.session_filter_menu = false;
-            self.session_filter_pick_day = false;
         }
         cx.notify();
     }
@@ -3455,9 +3511,14 @@ impl ProjectView {
                                         cx.notify();
                                     }))
                                     // Lista de agentes flotando debajo.
-                                    .when(self.new_session_menu, |d| {
-                                        d.child(deferred(div().absolute().top_full().left_0().mt_1().child(self.agent_menu(None, cx))).with_priority(1))
-                                    }),
+                                    .child(
+                                        Menu::new(
+                                            "new-session-menu",
+                                            div().top_full().left_0().mt_1(),
+                                            self.new_session_menu.then(|| motion::body(cx, |this, cx| this.agent_menu(None, cx))),
+                                        )
+                                        .over_web(),
+                                    ),
                             )
                             .when(!showing_archived, |d| d.child(self.session_filter_button(cx)))
                             .child(
@@ -3570,7 +3631,7 @@ impl ProjectView {
                     )
                     .child(right_panel::more_below(&self.sessions_scroll, style::panel())),
             )
-            .children(self.undo_bar(cx))
+            .child(self.undo_bar(cx))
             .when(!self.previous.is_empty(), |d| {
                 let expanded = self.previous_expanded;
                 d.child(
@@ -3768,10 +3829,11 @@ impl ProjectView {
         }
     }
 
-    /// `width`: lo que le toca al centro, para repartirlo entre el chat y el documento.
-    fn center(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    /// El chat, o lo que haya en su lugar, y a su derecha el documento.
+    fn center(&self, doc: rails::DocSide, cx: &mut Context<Self>) -> impl IntoElement {
         let session = self.shown_session.and_then(|id| self.tabs.iter().position(|t| t.id == id));
-        let doc_pane = self.visible_doc().map(|i| self.doc_pane(i, cx));
+        let chat = session.is_some_and(|i| matches!(self.tabs[i].kind, TabKind::Chat { .. })) && !self.organizer.shown;
+        let hold = if chat { motion::Hold::Column(ChatView::COLUMN + 48.) } else { motion::Hold::Left };
         let session_pane = session.map(|i| {
             div()
                 .id("session-pane")
@@ -3805,27 +3867,34 @@ impl ProjectView {
                 .child(view)
         });
         let session_pane = organizer.or(session_pane);
-        let content = match (session_pane, doc_pane) {
-            // El lado del documento existe siempre, aunque esté escondido: si el chat cambiara
+        let content = match (session_pane, self.visible_doc()) {
+            // El hueco del documento existe siempre, aunque esté escondido: si el chat cambiara
             // de sitio al abrir uno, se volvería a crear entero y la ventana parpadearía.
-            (Some(s), doc) => h_resizable("center-split")
+            (Some(s), _) => h_resizable("center-split")
                 .with_state(&self.center_split)
                 .with_handle_appearance(right_panel::quiet_handle())
-                .child(resizable_panel().size_range(px(right_panel::CHAT_MIN)..Pixels::MAX).child(s))
                 .child(
                     resizable_panel()
-                        .size(px((width / 2.).max(DOC_MIN)))
-                        .size_range(px(DOC_MIN)..px((width - right_panel::CHAT_MIN).max(DOC_MIN)))
+                        .size_range(px(right_panel::CHAT_MIN)..Pixels::MAX)
+                        .child(motion::glide("chat-side", doc.key, hold, s)),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px(doc.width))
+                        .size_range(px(DOC_MIN)..px(doc.max))
                         .fixed()
-                        .visible(doc.is_some())
-                        .children(doc),
+                        .visible(doc.open),
                 )
                 .into_any_element(),
-            (None, Some(d)) => d.into_any_element(),
-            (None, None) => v_flex()
-                .size_full()
-                .child(div().flex_1().min_h_0().child(self.empty_state(cx)))
-                .into_any_element(),
+            // Sin chat al lado, el documento ocupa todo el centro.
+            (None, Some(i)) => self.doc_pane(&self.tabs[i], cx),
+            (None, None) => motion::glide(
+                "empty-side",
+                doc.key,
+                motion::Hold::Column(0.),
+                v_flex().size_full().child(div().flex_1().min_h_0().child(self.empty_state(cx))),
+            )
+            .into_any_element(),
         };
         v_flex()
             .size_full()
@@ -3879,7 +3948,7 @@ impl ProjectView {
                         ),
                 )
             })
-            .child(div().flex_1().min_h_0().child(content))
+            .child(div().flex_1().min_h_0().relative().child(content).children(doc.card))
     }
 
     fn empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4228,7 +4297,7 @@ impl ProjectView {
             .into_any_element()
     }
 
-    fn merge_overlay(&self, modal: &MergeModal, cx: &mut Context<Self>) -> impl IntoElement {
+    fn merge_overlay(&self, modal: &MergeModal, at: Stage, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = modal.busy;
         let has_wt = modal.worktree.is_some();
         div()
@@ -4238,16 +4307,17 @@ impl ProjectView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(style::soft(style::bg(), 0.55))
+            .bg(style::soft(style::bg(), 0.55 * at.t))
             .on_click(cx.listener(|this, _, _, cx| {
                 if !this.merge_modal.as_ref().is_some_and(|m| m.busy) {
-                    this.merge_modal = None;
+                    this.merge_modal.close();
                     cx.notify();
                 }
             }))
             .child(
                 v_flex()
                     .id("merge-box")
+                    .map(|d| at.rise(d))
                     .w(px(440.))
                     .p_4()
                     .gap_3()
@@ -4277,7 +4347,7 @@ impl ProjectView {
                                     .hover(|d| d.bg(style::panel_hover()))
                                     .child(icons::ui("x", px(13.), style::muted()))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.merge_modal = None;
+                                        this.merge_modal.close();
                                         cx.notify();
                                     })),
                             ),
@@ -4391,7 +4461,7 @@ impl ProjectView {
             )
     }
 
-    fn rename_overlay(&self, modal: &RenameSession, cx: &mut Context<Self>) -> impl IntoElement {
+    fn rename_overlay(&self, modal: &RenameSession, at: Stage, cx: &mut Context<Self>) -> impl IntoElement {
         let selected_color = modal.color;
         div()
             .id("rename-backdrop")
@@ -4400,14 +4470,12 @@ impl ProjectView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(style::soft(style::bg(), 0.55))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.rename_modal = None;
-                cx.notify();
-            }))
+            .bg(style::soft(style::bg(), 0.55 * at.t))
+            .on_click(cx.listener(|this, _, window, cx| this.close_rename(window, cx)))
             .child(
                 v_flex()
                     .id("rename-box")
+                    .map(|d| at.rise(d))
                     .w(px(360.))
                     .p_4()
                     .gap_3()
@@ -4417,11 +4485,10 @@ impl ProjectView {
                     .bg(style::panel())
                     .shadow_lg()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         if ev.keystroke.key == "escape" {
                             cx.stop_propagation();
-                            this.rename_modal = None;
-                            cx.notify();
+                            this.close_rename(window, cx);
                         }
                     }))
                     .child(
@@ -4437,10 +4504,7 @@ impl ProjectView {
                                     .cursor_pointer()
                                     .hover(|d| d.bg(style::panel_hover()))
                                     .child(icons::ui("x", px(13.), style::muted()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.rename_modal = None;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(|this, _, window, cx| this.close_rename(window, cx))),
                             ),
                     )
                     .child(
@@ -4474,7 +4538,7 @@ impl ProjectView {
                                             .text_color(if selected_color.is_none() { style::text() } else { style::muted() })
                                             .child("Auto")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(m) = &mut this.rename_modal {
+                                                if let Some(m) = this.rename_modal.as_mut() {
                                                     m.color = None;
                                                     cx.notify();
                                                 }
@@ -4492,7 +4556,7 @@ impl ProjectView {
                                             .when(active, |d| d.border_2().border_color(style::text()))
                                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(m) = &mut this.rename_modal {
+                                                if let Some(m) = this.rename_modal.as_mut() {
                                                     m.color = Some(hex);
                                                     cx.notify();
                                                 }
@@ -4518,10 +4582,7 @@ impl ProjectView {
                                     .text_color(style::muted())
                                     .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
                                     .child("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.rename_modal = None;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(|this, _, window, cx| this.close_rename(window, cx))),
                             )
                             .child(
                                 div()
@@ -4535,7 +4596,7 @@ impl ProjectView {
                                     .bg(style::accent())
                                     .text_color(style::on_accent())
                                     .child("Save")
-                                    .on_click(cx.listener(|this, _, _, cx| this.confirm_rename(cx))),
+                                    .on_click(cx.listener(|this, _, window, cx| this.confirm_rename(window, cx))),
                             ),
                     ),
             )
@@ -4545,6 +4606,10 @@ impl ProjectView {
 impl Render for ProjectView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_shown(cx);
+        let rename = self.rename_modal.stage("rename", window, cx);
+        let board = self.board.stage("board", window, cx);
+        let merge = self.merge_modal.stage("merge", window, cx);
+        let compare = self.compare_modal.stage("compare", window, cx);
         v_flex()
             .key_context("Project")
             .track_focus(&self.focus)
@@ -4577,81 +4642,7 @@ impl Render for ProjectView {
             .relative()
             .bg(style::bg())
             .child(
-                div().flex_1().min_h_0().child({
-                    let saved = state::get(cx);
-                    let (left, right) = (saved.left_width.unwrap_or(248.).max(220.), saved.right_width.unwrap_or(256.));
-                    let folded_left = self.left_collapsed;
-                    let card = self.right_card_shown(cx);
-                    let strip = self.right_column_shown(cx) && !card;
-                    let taken = if folded_left { 44. } else { left };
-                    let window_width = f32::from(window.viewport_size().width);
-                    let right_max = right_panel::max_width(window_width, taken);
-                    let beside = match (card, strip) {
-                        (true, _) => right.min(right_max),
-                        (_, true) => right_panel::STRIP_SPACE,
-                        _ => 0.,
-                    };
-                    let center = window_width - taken - beside;
-                    h_flex()
-                        .size_full()
-                        .relative()
-                        .when(folded_left, |d| d.child(self.sidebar_rail(cx)))
-                        .child(
-                            div().flex_1().min_w_0().h_full().child(
-                                // Un solo acomodo para todo: al plegar un lado su panel se esconde sin
-                                // perder el ancho, el otro no se mueve y el chat no se vuelve a crear.
-                                h_resizable("project-layout")
-                                    .with_state(&self.layout)
-                                    .with_handle_appearance(right_panel::quiet_handle())
-                                    .child(
-                                        resizable_panel()
-                                            .size(px(left))
-                                            .size_range(px(220.)..px(420.))
-                                            .fixed()
-                                            .visible(!folded_left)
-                                            .children((!folded_left).then(|| self.left_sidebar(cx))),
-                                    )
-                                    .child(resizable_panel().child(self.center(center, cx)))
-                                    .child(
-                                        resizable_panel()
-                                            .size(px(right))
-                                            .size_range(px(right_panel::WIDTH.start)..px(right_max))
-                                            .fixed()
-                                            .visible(card)
-                                            .children(card.then(|| self.right_panel(cx))),
-                                    ),
-                            ),
-                        )
-                        .when(strip, |d| d.child(self.right_strip(cx)))
-                        // Barra completa flotando encima mientras el cursor está en ella.
-                        .when(folded_left && self.left_peek, |d| {
-                            d.child(
-                                div()
-                                    .id("sidebar-peek")
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left_0()
-                                    .w(px(left))
-                                    .occlude()
-                                    .shadow_lg()
-                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                        // Con un menú suyo abierto no se pliega (el menú sale fuera de la barra).
-                                        if !*hovered
-                                            && !this.new_session_menu
-                                            && this.new_session_line.is_none()
-                                            && !this.session_filter_menu
-                                            && this.row_menu.is_none()
-                                        {
-                                            this.left_peek = false;
-                                            this.rail_hovered = false;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(self.left_sidebar(cx)),
-                            )
-                        })
-                }),
+                div().flex_1().min_h_0().child(self.sides(window, cx)),
             )
             .when_some(self.quick_open.clone(), |d, qo| {
                 d.child(
@@ -4667,26 +4658,20 @@ impl Render for ProjectView {
                             this.quick_open = None;
                             cx.notify();
                         }))
-                        .child(div().id("quick-open-box").on_click(|_, _, cx| cx.stop_propagation()).child(qo))
-                        .with_animation("quick-open-in", crate::motion::once(crate::motion::FAST), |d, t| d.opacity(t)),
+                        .child(div().id("quick-open-box").on_click(|_, _, cx| cx.stop_propagation()).child(qo)),
                 )
             })
-            .when_some(self.rename_modal.as_ref().map(|m| self.rename_overlay(m, cx)), |d, el| d.child(el))
-            .when(self.board.is_some(), |d| d.child(self.board_overlay(cx)))
-            .when_some(self.merge_modal.as_ref().map(|m| self.merge_overlay(m, cx)), |d, el| d.child(el))
-            .when_some(self.compare_modal.as_ref().map(|m| self.compare_overlay(m, cx)), |d, el| d.child(el))
+            .children(self.rename_modal.seen().map(|m| self.rename_overlay(m, rename, cx)))
+            .children(self.board.seen().map(|b| self.board_overlay(b, board, cx)))
+            .children(self.merge_modal.seen().map(|m| self.merge_overlay(m, merge, cx)))
+            .children(self.compare_modal.seen().map(|m| self.compare_overlay(m, compare, cx)))
+            // Un diálogo que va saliendo ya no recibe clics.
+            .children([rename, board, merge, compare].into_iter().find_map(Stage::shield))
             // Algo flota sobre el centro: el lienzo (ventana nativa) se esconde para no taparlo.
+            // Los menús lo piden ellos (`Menu::over_web`).
             .when(
                 self.quick_open.is_some()
-                    || self.rename_modal.is_some()
-                    || self.board.is_some()
-                    || self.merge_modal.is_some()
-                    || self.compare_modal.is_some()
-                    || self.new_session_menu
-                    || self.session_filter_menu
-                    || self.row_menu.is_some()
-                    || self.pr_filter_menu.is_some()
-                    || self.pr_session_menu.is_some(),
+                    || [rename, board, merge, compare].iter().any(|dialog| dialog.shown()),
                 |d| {
                     crate::webview::cover();
                     d

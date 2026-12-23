@@ -359,7 +359,7 @@ impl ProjectView {
     pub(super) fn open_board(&mut self, line: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        self.board = Some(Board {
+        self.board.open(Board {
             filter: BoardFilter::Active,
             selected: None,
             menu: None,
@@ -375,7 +375,7 @@ impl ProjectView {
         if let Some(id) = line {
             // Una línea archivada se abre en la vista de archivadas.
             if self.lines.get(&id).is_some_and(|l| l.archived) {
-                if let Some(b) = &mut self.board {
+                if let Some(b) = self.board.as_mut() {
                     b.filter = BoardFilter::Archived;
                 }
             }
@@ -394,15 +394,16 @@ impl ProjectView {
         }
     }
 
-    fn close_board(&mut self, cx: &mut Context<Self>) {
-        self.board = None;
+    fn close_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.board.close();
+        self.focus_active(window, cx);
         cx.notify();
     }
 
     /// Clic en una línea: la elige; clic otra vez en la elegida: la suelta.
     fn toggle_line(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.board.as_ref().is_some_and(|b| b.selected.as_deref() == Some(id.as_str())) {
-            if let Some(b) = &mut self.board {
+            if let Some(b) = self.board.as_mut() {
                 b.selected = None;
                 b.menu = None;
                 b.name_input = None;
@@ -432,7 +433,7 @@ impl ProjectView {
                 }
             }
         });
-        if let Some(board) = &mut self.board {
+        if let Some(board) = self.board.as_mut() {
             board.selected = Some(id.clone());
             board.menu = None;
             board.name_input = Some((id, input));
@@ -442,7 +443,7 @@ impl ProjectView {
     }
 
     fn toggle_menu(&mut self, menu: BoardMenu, cx: &mut Context<Self>) {
-        if let Some(board) = &mut self.board {
+        if let Some(board) = self.board.as_mut() {
             board.menu = if board.menu.as_ref() == Some(&menu) { None } else { Some(menu) };
         }
         cx.notify();
@@ -456,7 +457,7 @@ impl ProjectView {
             _ => false,
         });
         if let Some(i) = live {
-            self.board = None;
+            self.board.close();
             self.activate(i, window, cx);
             return;
         }
@@ -466,7 +467,7 @@ impl ProjectView {
         let cwd = PathBuf::from(&s.cwd);
         let cwd = if cwd.is_dir() { cwd } else { self.root.clone() };
         self.previous.retain(|p| p.uid.as_deref() != Some(uid));
-        self.board = None;
+        self.board.close();
         if s.chat {
             let opts = ChatOpts { resume: s.conversation.clone(), uid: Some(uid.to_string()), line: Some(line.id.clone()), cwd: Some(cwd), ..Default::default() };
             self.open_chat_with(harness, opts, window, cx);
@@ -497,7 +498,7 @@ impl ProjectView {
         let cwd = self.line_cwd(line);
         // Una terminal simple no recibe la nota de la línea.
         let paste = (!line.stations.is_empty() && harness != Harness::Shell).then(|| line.relay_note());
-        self.board = None;
+        self.board.close();
         self.new_session_menu = false;
         self.new_session_line = None;
         self.left_peek = false;
@@ -521,7 +522,7 @@ impl ProjectView {
         let paste = (harness != Harness::Shell).then(|| {
             format!("{}\nThis session is a sub-task that branches off that goal. The sub-task is: ", parent.relay_note())
         });
-        self.board = None;
+        self.board.close();
         self.new_session_menu = false;
         self.new_session_line = None;
         self.left_peek = false;
@@ -566,7 +567,7 @@ impl ProjectView {
         };
         let station = format!("{} · {}", kind.station(), harness.label());
         self.lines.add_station(&line_id, &station, StationSource::Connection, None, StationState::Active);
-        self.board = None;
+        self.board.close();
         // Si la sesión autora es un chat, el revisor también: así sus respuestas
         // pueden ir y venir solas (rondas automáticas).
         let trains = self.trains(cx);
@@ -732,7 +733,7 @@ impl ProjectView {
                 cx.notify();
             });
         }
-        self.board = None;
+        self.board.close();
         self.active = Some(tab);
         cx.notify();
     }
@@ -953,8 +954,7 @@ impl ProjectView {
 
     // ── Board a pantalla completa ──────────────────────────────────────
 
-    pub(super) fn board_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(board) = &self.board else { return div().into_any_element() };
+    pub(super) fn board_overlay(&self, board: &Board, at: Stage, cx: &mut Context<Self>) -> AnyElement {
         let trains = self.trains(cx);
         let filter = board.filter;
         let rows: Vec<(&Line, usize)> = self
@@ -1003,7 +1003,7 @@ impl ProjectView {
                     .hover(|d| d.bg(style::panel_hover()))
                     .child(f.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(b) = &mut this.board {
+                        if let Some(b) = this.board.as_mut() {
                             b.filter = f;
                             b.pan_x = 0.;
                             b.pan_y = 0.;
@@ -1031,7 +1031,7 @@ impl ProjectView {
                             .tooltip(|window, cx| Tooltip::new("Zoom out").build(window, cx))
                             .child("−")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(b) = &mut this.board {
+                                if let Some(b) = this.board.as_mut() {
                                     let anchor = b
                                         .viewport
                                         .get()
@@ -1063,7 +1063,7 @@ impl ProjectView {
                             .tooltip(|window, cx| Tooltip::new("Zoom in").build(window, cx))
                             .child("+")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(b) = &mut this.board {
+                                if let Some(b) = this.board.as_mut() {
                                     let anchor = b
                                         .viewport
                                         .get()
@@ -1090,7 +1090,7 @@ impl ProjectView {
                             .tooltip(|window, cx| Tooltip::new("Fit all lines in view").build(window, cx))
                             .child("Fit")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(b) = &mut this.board {
+                                if let Some(b) = this.board.as_mut() {
                                     b.fit(track_w, height);
                                 }
                                 cx.notify();
@@ -1107,7 +1107,7 @@ impl ProjectView {
                     .hover(|d| d.bg(style::panel_hover()))
                     .tooltip(|window, cx| Tooltip::new("Close (Esc)").build(window, cx))
                     .child(icons::ui("x", px(14.), style::muted()))
-                    .on_click(cx.listener(|this, _, _, cx| this.close_board(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.close_board(window, cx))),
             );
 
         // Posiciones de cada fila (para dibujar sub-líneas desde su padre).
@@ -1208,7 +1208,7 @@ impl ProjectView {
             .border_color(style::border())
             .bg(style::bg())
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                let Some(b) = &mut this.board else { return };
+                let Some(b) = this.board.as_mut() else { return };
                 let delta = ev.delta.pixel_delta(window.line_height());
                 if ev.modifiers.platform || ev.modifiers.control {
                     let factor = (1. + f32::from(delta.y) * 0.004).clamp(0.75, 1.35);
@@ -1224,7 +1224,7 @@ impl ProjectView {
                 cx.notify();
             }))
             .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| {
-                let Some(b) = &mut this.board else { return };
+                let Some(b) = this.board.as_mut() else { return };
                 let factor = (1. + ev.delta).clamp(0.5, 2.0);
                 let anchor = b
                     .viewport
@@ -1351,14 +1351,14 @@ impl ProjectView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    if let Some(b) = &mut this.board {
+                    if let Some(b) = this.board.as_mut() {
                         b.dragging = Some(ev.position);
                     }
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                let Some(b) = &mut this.board else { return };
+                let Some(b) = this.board.as_mut() else { return };
                 if let Some(last) = b.dragging {
                     if ev.dragging() {
                         b.pan_x += f32::from(ev.position.x - last.x);
@@ -1374,7 +1374,7 @@ impl ProjectView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if let Some(b) = &mut this.board {
+                    if let Some(b) = this.board.as_mut() {
                         if b.dragging.take().is_some() {
                             cx.notify();
                         }
@@ -1384,7 +1384,7 @@ impl ProjectView {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if let Some(b) = &mut this.board {
+                    if let Some(b) = this.board.as_mut() {
                         if b.dragging.take().is_some() {
                             cx.notify();
                         }
@@ -1392,7 +1392,7 @@ impl ProjectView {
                 }),
             )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                let Some(b) = &mut this.board else { return };
+                let Some(b) = this.board.as_mut() else { return };
                 let delta = ev.delta.pixel_delta(window.line_height());
                 if ev.modifiers.platform || ev.modifiers.control {
                     let factor = (1. + f32::from(delta.y) * 0.004).clamp(0.75, 1.35);
@@ -1409,7 +1409,7 @@ impl ProjectView {
                 cx.notify();
             }))
             .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| {
-                let Some(b) = &mut this.board else { return };
+                let Some(b) = this.board.as_mut() else { return };
                 let factor = (1. + ev.delta).clamp(0.5, 2.0);
                 let anchor = b
                     .viewport
@@ -1473,13 +1473,15 @@ impl ProjectView {
             .id("board-overlay")
             .absolute()
             .inset_0()
+            // A pantalla completa no hay de dónde salir: solo un fundido.
+            .opacity(at.t)
             .occlude()
             .bg(style::bg())
             .track_focus(&board.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    this.close_board(cx);
+                    this.close_board(window, cx);
                 }
             }))
             .child(
@@ -1564,7 +1566,7 @@ impl ProjectView {
         self.lines.set_git(&done, 0, true, None);
         if board {
             self.open_board(Some(plan), window, cx);
-            if let Some(b) = &mut self.board {
+            if let Some(b) = self.board.as_mut() {
                 b.filter = BoardFilter::All;
             }
         }
@@ -1688,7 +1690,7 @@ impl ProjectView {
                                         if let Some(session) = this.lines.line_of(&uid).and_then(|l| l.sessions.iter().find(|s| s.uid == uid)).cloned() {
                                             this.lines.attach(&target, session);
                                         }
-                                        if let Some(b) = &mut this.board {
+                                        if let Some(b) = this.board.as_mut() {
                                             b.menu = None;
                                         }
                                         cx.notify();
@@ -1701,7 +1703,7 @@ impl ProjectView {
                                         let id = this.lines.create(&format!("{} session", session.label), LineKind::Task, None, false);
                                         this.lines.attach(&id, session);
                                     }
-                                    if let Some(b) = &mut this.board {
+                                    if let Some(b) = this.board.as_mut() {
                                         b.menu = None;
                                     }
                                     cx.notify();
@@ -1792,7 +1794,7 @@ impl ProjectView {
                                 .hover(|d| d.text_color(style::muted()))
                                 .child(name.clone())
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.board = None;
+                                    this.board.close();
                                     this.open_file(open_path.clone(), window, cx);
                                 })),
                         )
@@ -1838,7 +1840,7 @@ impl ProjectView {
                             let id = id.clone();
                             move |this, _, _, cx| {
                                 this.lines.set_parent(&id, None);
-                                if let Some(b) = &mut this.board {
+                                if let Some(b) = this.board.as_mut() {
                                     b.menu = None;
                                 }
                                 cx.notify();
@@ -1849,7 +1851,7 @@ impl ProjectView {
                             let target = l.id.clone();
                             menu_item(SharedString::from(format!("parent-{}", l.id)), l.name.clone()).on_click(cx.listener(move |this, _, _, cx| {
                                 this.lines.set_parent(&id, Some(target.clone()));
-                                if let Some(b) = &mut this.board {
+                                if let Some(b) = this.board.as_mut() {
                                     b.menu = None;
                                 }
                                 cx.notify();

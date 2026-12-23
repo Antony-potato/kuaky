@@ -742,7 +742,16 @@ impl ProjectView {
         self.snooze(&uid, jiff::Timestamp::now().as_second() + secs, cx);
     }
 
-    pub(super) fn row_menu_popup(&self, tab_id: usize, info: &SessionInfo, menu: RowMenu, cx: &mut Context<Self>) -> AnyElement {
+    /// El menú de la sesión `tab_id`, con sus datos de ahora.
+    pub(super) fn row_menu_of(&self, tab_id: usize, menu: RowMenu, cx: &mut Context<Self>) -> AnyElement {
+        let info = self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| self.session_info(t, Instant::now(), cx));
+        match info {
+            Some(info) => self.row_menu_popup(tab_id, &info, menu, cx),
+            None => div().into_any_element(),
+        }
+    }
+
+    fn row_menu_popup(&self, tab_id: usize, info: &SessionInfo, menu: RowMenu, cx: &mut Context<Self>) -> AnyElement {
         let section = self.section_of(&info.uid, info.badge);
         let line = self.lines.line_of(&info.uid).map(|l| l.id.clone());
         let pinned = line.as_ref().is_some_and(|l| self.pinned_lines.contains(l));
@@ -845,32 +854,37 @@ impl ProjectView {
         .into_any_element()
     }
 
-    /// "Settled · Undo" al pie de la barra durante unos segundos.
-    pub(super) fn undo_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let undo = self.undo.as_ref()?;
-        let bar = h_flex()
-            .mx_3()
-            .mb_2()
-            .px_3()
-            .py_1p5()
-            .gap_2()
-            .items_center()
-            .rounded_md()
-            .border_1()
-            .border_color(style::border())
-            .bg(style::panel_hover())
-            .text_xs()
-            .child(div().flex_1().min_w_0().truncate().text_color(style::muted()).child(undo.label.clone()))
-            .child(
-                div()
-                    .id("sidebar-undo")
-                    .cursor_pointer()
-                    .text_color(style::text())
-                    .hover(|d| d.text_color(style::muted()))
-                    .child("Undo")
-                    .on_click(cx.listener(|this, _, window, cx| this.run_undo(window, cx))),
-            );
-        Some(crate::motion::fade_in(bar, SharedString::from(format!("undo-{}", undo.serial)), crate::motion::FAST).into_any_element())
+    /// "Settled · Undo": se asoma al pie de la barra durante unos segundos.
+    pub(super) fn undo_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = self.undo.as_ref().map(|undo| SharedString::from(undo.label.clone()));
+        let bar = label.map(|label| {
+            motion::body(cx, move |_, cx| {
+                h_flex()
+                    .mx_3()
+                    .mb_2()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(style::border())
+                    .bg(style::panel_hover())
+                    .text_xs()
+                    .child(div().flex_1().min_w_0().truncate().text_color(style::muted()).child(label.clone()))
+                    .child(
+                        div()
+                            .id("sidebar-undo")
+                            .cursor_pointer()
+                            .text_color(style::text())
+                            .hover(|d| d.text_color(style::muted()))
+                            .child("Undo")
+                            .on_click(cx.listener(|this, _, window, cx| this.run_undo(window, cx))),
+                    )
+                    .into_any_element()
+            })
+        });
+        motion::Unroll::new("undo-bar", bar)
     }
 }
 

@@ -2,6 +2,7 @@
 //! *Resolve & merge* si tiene conflictos), descripción y archivos. Los cambios de un
 //! archivo se abren debajo de él.
 
+use crate::motion::{self, Menu};
 use crate::project::Harness;
 use crate::style;
 use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
@@ -125,6 +126,53 @@ impl PrView {
 
     fn menu_just_closed(&self) -> bool {
         self.session_menu_closed.is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+    }
+
+    /// Con qué agente empezar una sesión sobre este PR.
+    fn agent_popup(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (number, agents, body) = (self.number, self.agents.clone(), self.current_body());
+        v_flex()
+            .id("pr-view-agent-menu")
+            .occlude()
+            .w(px(200.))
+            .p_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(style::border())
+            .bg(style::panel())
+            .shadow_lg()
+            .text_color(style::text())
+            .when(agents.is_empty(), |d| {
+                d.child(div().px_2().py_1().text_xs().text_color(style::faint()).child("No agents found"))
+            })
+            .children(agents.into_iter().map(|h| {
+                let body = body.clone();
+                h_flex()
+                    .id(SharedString::from(format!("pr-view-launch-{}", h.key())))
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(style::panel_hover()))
+                    .child(crate::project::harness_badge(h))
+                    .child(div().flex_1().min_w_0().truncate().child(h.label()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.session_menu = false;
+                        cx.emit(PrEvent::StartSession { number, harness: h, body: body.clone() });
+                        cx.notify();
+                    }))
+            }))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.session_menu {
+                    this.session_menu = false;
+                    this.session_menu_closed = Some(Instant::now());
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
     }
 
     fn current_body(&self) -> Option<String> {
@@ -251,7 +299,6 @@ pub fn merge_button(id: impl Into<ElementId>, conflicts: bool, small: bool) -> S
 impl PrView {
     /// Lo que va en el encabezado de la tarjeta: su sesión (o empezar una) y GitHub.
     pub fn actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let number = self.number;
         let session = match self.session.clone() {
             Some((uid, name)) => {
                 let tip: SharedString = format!("Open session: {}", crate::lines::short(&name, 60)).into();
@@ -262,8 +309,6 @@ impl PrView {
             }
             None => {
                 let menu_open = self.session_menu;
-                let agents = self.agents.clone();
-                let body = self.current_body();
                 crate::icons::button("pr-start-session", "message-square-plus")
                     .relative()
                     .when(menu_open, |d| d.bg(style::panel_hover()))
@@ -273,57 +318,14 @@ impl PrView {
                         this.session_menu = !this.session_menu && !this.menu_just_closed();
                         cx.notify();
                     }))
-                    .when(menu_open, |d| {
-                        crate::webview::cover();
-                        d.child(
-                            deferred(
-                                div().absolute().top_full().right_0().mt_1().child(
-                                    v_flex()
-                                        .id("pr-view-agent-menu")
-                                        .occlude()
-                                        .w(px(200.))
-                                        .p_1()
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(style::border())
-                                        .bg(style::panel())
-                                        .shadow_lg()
-                                        .text_color(style::text())
-                                        .when(agents.is_empty(), |d| {
-                                            d.child(div().px_2().py_1().text_xs().text_color(style::faint()).child("No agents found"))
-                                        })
-                                        .children(agents.into_iter().map(|h| {
-                                            let body = body.clone();
-                                            h_flex()
-                                                .id(SharedString::from(format!("pr-view-launch-{}", h.key())))
-                                                .gap_2()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_md()
-                                                .text_sm()
-                                                .cursor_pointer()
-                                                .hover(|d| d.bg(style::panel_hover()))
-                                                .child(crate::project::harness_badge(h))
-                                                .child(div().flex_1().min_w_0().truncate().child(h.label()))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.session_menu = false;
-                                                    cx.emit(PrEvent::StartSession { number, harness: h, body: body.clone() });
-                                                    cx.notify();
-                                                }))
-                                        }))
-                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                            if this.session_menu {
-                                                this.session_menu = false;
-                                                this.session_menu_closed = Some(Instant::now());
-                                                cx.notify();
-                                            }
-                                        })),
-                                ),
-                            )
-                            .with_priority(1),
+                    .child(
+                        Menu::new(
+                            "pr-agents-popup",
+                            div().top_full().right_0().mt_1(),
+                            menu_open.then(|| motion::body(cx, |this, cx| this.agent_popup(cx))),
                         )
-                    })
+                        .over_web(),
+                    )
                     .into_any_element()
             }
         };

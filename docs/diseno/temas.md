@@ -108,7 +108,9 @@ Salen de tu DESIGN.md (§6) y de la guía de movimiento de HyperFrames, ajustada
 | Curva de entrada | `cubic-bezier(0.16, 1, 0.3, 1)` (out-expo). Es la misma que `easing_enter` de GPUI Kit |
 | Curva de movimiento | `cubic-bezier(0.76, 0, 0.24, 1)` (in-out-quart) |
 | Curva de salida | `cubic-bezier(0.4, 0, 1, 1)` (`easing_exit` de GPUI Kit) |
-| Duraciones | micro 120-160 ms · normal 200-240 ms · lenta 320 ms. Las salidas son ~45 % más cortas que las entradas |
+| Duraciones | micro 120-160 ms · normal 200-240 ms · lenta 320 ms. Las salidas son entre 33 y 45 % más cortas que las entradas |
+| Abrir y cerrar | Cada cosa sale de donde vive y vuelve ahí ("Riel", §6). Lo que empuja usa la curva de entrada también al cerrar; lo que flota usa la de salida |
+| Teclado | ⌘K y ⌘P no se animan: se usan muchas veces al día y se escribe en cuanto abren |
 | Escalonado | 50 ms entre filas, máximo 8 filas |
 | Resortes | Solo en posición (el indicador de pestaña), con amortiguación 0.85. Opacidad y color nunca rebotan |
 | Prohibido | Rebotes en la interfaz, pulsos o "respiraciones" en bucle, sombras en hover, animar todo lo que aparece, animar dentro del editor y la terminal |
@@ -127,7 +129,7 @@ Todo vive en [`motion.rs`](../../crates/kuaky/src/motion.rs): curva de entrada o
 | 3 | Números de Home | Cuentan desde el valor anterior al nuevo al cambiar el rango o el agente (320 ms) | `home.rs` → `Counter` |
 | 4 | Línea con agente trabajando | Un segmento recorre una pista a velocidad constante (1.2 s, repite) | `home.rs` → `progress_sweep` |
 | 5 | Aviso *needs you* | Aparece con un fundido una sola vez | `home.rs` |
-| 6 | Settings | Entra con un fundido de 160 ms | `app.rs` (`settings-in`) |
+| 6 | Settings | Ver "Riel", abajo | `app.rs` (`settings`) |
 | 7 | Rango de días seleccionado | Su fondo aparece con un fundido de 160 ms | `home.rs` (`range-bg-…`) |
 | 8 | Barras de límite (5 h / semana) | Se llenan desde 0 al abrir Home (320 ms) | `home.rs` (`limit-…`) |
 
@@ -141,12 +143,30 @@ Todo vive en [`motion.rs`](../../crates/kuaky/src/motion.rs): curva de entrada o
 | 12 | Herramienta en curso | Su ícono parpadea lento (1 por segundo) | 8 cuadros/s |
 | 13 | Al expandir un grupo de herramientas o un razonamiento | El contenido entra con fundido | Solo mientras dura |
 | 14 | Punto de estado en el sidebar | Al cambiar de estado entra con fundido; si pasa a rojo (te necesita) destella dos veces | Solo al cambiar |
-| 15 | Quick open (⌘P), avisos de Actions | Fundido corto | Solo mientras dura |
+| 15 | Avisos de Actions | Fundido corto. Quick open (⌘P) y la paleta (⌘K) abren sin animación | Solo mientras dura |
 | 16 | Cambio de sesión o de documento | Sin animación: entrar desde transparente se veía como un parpadeo en cada clic | Ninguno |
 
 **Regla de carga:** lo que se repite usa `with_max_fps` (8 o 15 cuadros/s) y `repeat_synced` para que todo vaya con el mismo reloj; lo que pasa una vez dura menos de 320 ms. Antes, mientras un agente trabajaba, kuaky repintaba la ventana ~60 veces por segundo (medido: 20-44 % de CPU en un MacBook Air M1).
 
-**Diferencias con el plan:** el indicador del rango no se desliza (GPUI no da el ancho de cada opción sin medirlo), así que solo hace un fundido; Settings no escala porque GPUI no transforma `div`s, solo SVG. No hay salidas animadas: GPUI quita el elemento de inmediato.
+**Diferencias con el plan:** el indicador del rango no se desliza (GPUI no da el ancho de cada opción sin medirlo), así que solo hace un fundido; Settings no escala porque GPUI no transforma `div`s, solo SVG.
+
+### Riel: abrir y cerrar
+
+| Dónde | Qué hace | Abre / cierra | Código |
+|---|---|---|---|
+| Barra izquierda | Se desliza opaca desde el borde, por encima de la tira de íconos, y el chat se corre con ella | 240 / 160 ms | `rails.rs` |
+| Columna derecha y su tira | La tarjeta sale hacia la derecha y destapa la tira | 240 / 160 ms | `rails.rs` |
+| Documento | Entra opaco desde la derecha y tapa la columna, que no se mueve | 240 / 160 ms | `rails.rs` |
+| Secciones de la columna, lista de documentos, agentes de un conflicto, aviso de deshacer | Crecen en alto y empujan lo de abajo; el contenido entra con fundido | 240 / 160 ms | `right_panel.rs`, `motion::Unroll` |
+| Menús | Se despliegan desde su botón (recorte vertical + fundido) | 160 / 90 ms | `motion::Menu` |
+| Ajustes y cuadros de diálogo | Suben 8 px con un fundido | 240 / 130 ms | `motion::Held`, `Stage::rise` |
+| Mapa del proyecto | Solo un fundido: ocupa toda la pantalla | 240 / 130 ms | `metro.rs` |
+
+- **Salidas.** GPUI quita un elemento en cuanto deja de pintarse, así que quien cierra algo lo sigue pintando hasta que termina: `Held` guarda el valor y `Menu`/`Unroll` guardan su contenido. Mientras sale no recibe clics (`Stage::shield`) y el teclado ya volvió al chat.
+- **Interrupciones.** Si se abre y se cierra a medias, sigue desde donde iba.
+- **Los lados están siempre en el mismo sitio del árbol**, encima del acomodo y con un hueco vacío debajo. Moverlos de padre les cambiaría el id y perderían el desplazamiento.
+- **El chat no se vuelve a acomodar en cada cuadro:** toma su ancho final de una vez y se pinta corrido hasta llegar (`motion::glide`).
+- **Para mirarlo cuadro a cuadro:** con `--features screenshot`, `KUAKY_DEMO_MOTION=bar,doc,close KUAKY_DEMO_SLOW=10 KUAKY_SCREENSHOT=<carpeta>`.
 
 ## Fuentes
 

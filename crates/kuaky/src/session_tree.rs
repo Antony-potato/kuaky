@@ -322,10 +322,13 @@ impl ProjectView {
                         cx.notify();
                     }))),
             )
-            .when(adding, |d| {
-                crate::webview::cover();
-                d.child(deferred(div().absolute().top_full().right_0().mt_1().child(self.agent_menu(Some(line.id.clone()), cx))).with_priority(1))
-            })
+            .child(
+                Menu::new("line-menu", div().top_full().right_0().mt_1(), adding.then(|| {
+                    let line = line.id.clone();
+                    motion::body(cx, move |this, cx| this.agent_menu(Some(line.clone()), cx))
+                }))
+                .over_web(),
+            )
             .when(!adding, |d| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
             // Soltar una sesión aquí la pasa a este objetivo.
             .drag_over::<DraggedSession>(|s, _, _, _| s.bg(style::accent_alpha(0.18)))

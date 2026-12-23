@@ -364,26 +364,7 @@ impl ProjectView {
         self.pr_session_closed.is_some_and(|t| t.elapsed() < Duration::from_millis(300))
     }
 
-    /// Panel derecho de PRs: barra de filtros (día y autor) + actualización + filas.
-    pub(super) fn prs_panel_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.repo.is_none() {
-            return panel_message("This folder is not a git repository.").into_any_element();
-        }
-        let tz = jiff::tz::TimeZone::system();
-        let today = jiff::Zoned::now().date();
-        let all_prs = self.open_prs();
-        let authors = pr_authors(&all_prs);
-        let filtered: Vec<&PullRequest> = all_prs
-            .iter()
-            .filter(|pr| pr_matches_filters(pr, &self.pr_date_filter, self.pr_author_filter.as_deref(), today, &tz))
-            .collect();
-        let has_filters = self.pr_date_filter != DateFilter::All || self.pr_author_filter.is_some();
-
-        let date_open = self.pr_filter_menu == Some(PrFilterMenu::Date);
-        let date_active = self.pr_date_filter != DateFilter::All;
-        let author_open = self.pr_filter_menu == Some(PrFilterMenu::Author);
-        let author_active = self.pr_author_filter.is_some();
-
+    fn date_popup(&self, cx: &mut Context<Self>) -> AnyElement {
         let date_item = |id: SharedString, text: String, target: DateFilter, cx: &mut Context<Self>| {
             let selected = self.pr_date_filter == target;
             h_flex()
@@ -403,7 +384,6 @@ impl ProjectView {
                     cx.stop_propagation();
                     this.pr_date_filter = target.clone();
                     this.pr_filter_menu = None;
-                    this.pr_filter_pick_day = false;
                     cx.notify();
                 }))
                 .into_any_element()
@@ -411,6 +391,171 @@ impl ProjectView {
 
         let day_selected = matches!(self.pr_date_filter, DateFilter::Day(_));
         let pick_open = self.pr_filter_pick_day || day_selected;
+
+        let days = DateFilter::last_14_days(jiff::Zoned::now().date());
+        v_flex()
+            .id("pr-date-menu")
+            .occlude()
+            .w(px(192.))
+            .p_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(style::border())
+            .bg(style::panel())
+            .shadow_lg()
+            .text_color(style::text())
+            .child(date_item("pf-all".into(), "All".into(), DateFilter::All, cx))
+            .child(date_item("pf-today".into(), "Today".into(), DateFilter::Today, cx))
+            .child(date_item("pf-yesterday".into(), "Yesterday".into(), DateFilter::Yesterday, cx))
+            .child(date_item("pf-week".into(), "This week".into(), DateFilter::ThisWeek, cx))
+            .child(
+                h_flex()
+                    .id("pf-pick-day")
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(if day_selected { style::text() } else { style::muted() })
+                    .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .flex_none()
+                            .child(icons::ui(if pick_open { "chevron-down" } else { "chevron-right" }, px(11.), style::faint())),
+                    )
+                    .child("Pick a day…")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pr_filter_pick_day = !this.pr_filter_pick_day;
+                        cx.notify();
+                    })),
+            )
+            .when(pick_open, |d| {
+                d.child(
+                    div()
+                        .id("pf-days-list")
+                        .max_h(px(210.))
+                        .overflow_y_scroll()
+                        .pl_3()
+                        .child(v_flex().children(days.into_iter().map(|(ymd, text)| {
+                            date_item(SharedString::from(format!("pf-day-{ymd}")), text, DateFilter::Day(ymd), cx)
+                        }))),
+                )
+            })
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.pr_filter_menu == Some(PrFilterMenu::Date) {
+                    this.pr_filter_menu = None;
+                    this.pr_filter_closed = Some(Instant::now());
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn author_popup(&self, cx: &mut Context<Self>) -> AnyElement {
+        let authors = pr_authors(&self.open_prs());
+        let current = self.pr_author_filter.clone();
+        v_flex()
+            .id("pr-author-menu")
+            .occlude()
+            .w(px(196.))
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .p_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(style::border())
+            .bg(style::panel())
+            .shadow_lg()
+            .text_color(style::text())
+            .child(
+                h_flex()
+                    .id("pa-all")
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(if current.is_none() { style::text() } else { style::muted() })
+                    .when(current.is_none(), |d| d.bg(style::panel_hover()))
+                    .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .flex_none()
+                            .when(current.is_none(), |d| d.child(icons::ui("check", px(11.), style::text()))),
+                    )
+                    .child("All authors")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pr_author_filter = None;
+                        this.pr_filter_menu = None;
+                        cx.notify();
+                    })),
+            )
+            .when(authors.is_empty(), |d| {
+                d.child(div().px_2().py_1().text_xs().text_color(style::faint()).child("No authors"))
+            })
+            .children(authors.into_iter().map(|(login, count)| {
+                let selected = current.as_deref() == Some(login.as_str());
+                let target = login.clone();
+                h_flex()
+                    .id(SharedString::from(format!("pa-{login}")))
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(if selected { style::text() } else { style::muted() })
+                    .when(selected, |d| d.bg(style::panel_hover()))
+                    .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .flex_none()
+                            .when(selected, |d| d.child(icons::ui("check", px(11.), style::text()))),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(login))
+                    .child(div().flex_none().text_color(style::faint()).child(count.to_string()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pr_author_filter = Some(target.clone());
+                        this.pr_filter_menu = None;
+                        cx.notify();
+                    }))
+            }))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.pr_filter_menu == Some(PrFilterMenu::Author) {
+                    this.pr_filter_menu = None;
+                    this.pr_filter_closed = Some(Instant::now());
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// Panel derecho de PRs: barra de filtros (día y autor) + actualización + filas.
+    pub(super) fn prs_panel_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.repo.is_none() {
+            return panel_message("This folder is not a git repository.").into_any_element();
+        }
+        let tz = jiff::tz::TimeZone::system();
+        let today = jiff::Zoned::now().date();
+        let all_prs = self.open_prs();
+        let filtered: Vec<&PullRequest> = all_prs
+            .iter()
+            .filter(|pr| pr_matches_filters(pr, &self.pr_date_filter, self.pr_author_filter.as_deref(), today, &tz))
+            .collect();
+        let has_filters = self.pr_date_filter != DateFilter::All || self.pr_author_filter.is_some();
+
+        let date_open = self.pr_filter_menu == Some(PrFilterMenu::Date);
+        let date_active = self.pr_date_filter != DateFilter::All;
+        let author_open = self.pr_filter_menu == Some(PrFilterMenu::Author);
+        let author_active = self.pr_author_filter.is_some();
 
         let toolbar = h_flex()
             .gap_1()
@@ -439,80 +584,18 @@ impl ProjectView {
                         } else {
                             Some(PrFilterMenu::Date)
                         };
-                        if this.pr_filter_menu.is_none() {
-                            this.pr_filter_pick_day = false;
-                        }
+                        // Al abrir y no al cerrar: si no, el menú encogería mientras sale.
+                        this.pr_filter_pick_day = false;
                         cx.notify();
                     }))
-                    .when(date_open, |d| {
-                        let days = DateFilter::last_14_days(today);
-                        d.child(
-                            deferred(
-                                div().absolute().top_full().left_0().mt_1().child(
-                                    v_flex()
-                                        .id("pr-date-menu")
-                                        .occlude()
-                                        .w(px(192.))
-                                        .p_1()
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(style::border())
-                                        .bg(style::panel())
-                                        .shadow_lg()
-                                        .text_color(style::text())
-                                        .child(date_item("pf-all".into(), "All".into(), DateFilter::All, cx))
-                                        .child(date_item("pf-today".into(), "Today".into(), DateFilter::Today, cx))
-                                        .child(date_item("pf-yesterday".into(), "Yesterday".into(), DateFilter::Yesterday, cx))
-                                        .child(date_item("pf-week".into(), "This week".into(), DateFilter::ThisWeek, cx))
-                                        .child(
-                                            h_flex()
-                                                .id("pf-pick-day")
-                                                .gap_2()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_md()
-                                                .text_xs()
-                                                .cursor_pointer()
-                                                .text_color(if day_selected { style::text() } else { style::muted() })
-                                                .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-                                                .child(
-                                                    div()
-                                                        .w(px(12.))
-                                                        .flex_none()
-                                                        .child(icons::ui(if pick_open { "chevron-down" } else { "chevron-right" }, px(11.), style::faint())),
-                                                )
-                                                .child("Pick a day…")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.pr_filter_pick_day = !this.pr_filter_pick_day;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .when(pick_open, |d| {
-                                            d.child(
-                                                div()
-                                                    .id("pf-days-list")
-                                                    .max_h(px(210.))
-                                                    .overflow_y_scroll()
-                                                    .pl_3()
-                                                    .child(v_flex().children(days.into_iter().map(|(ymd, text)| {
-                                                        date_item(SharedString::from(format!("pf-day-{ymd}")), text, DateFilter::Day(ymd), cx)
-                                                    }))),
-                                            )
-                                        })
-                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                            if this.pr_filter_menu == Some(PrFilterMenu::Date) {
-                                                this.pr_filter_menu = None;
-                                                this.pr_filter_pick_day = false;
-                                                this.pr_filter_closed = Some(Instant::now());
-                                                cx.notify();
-                                            }
-                                        })),
-                                ),
-                            )
-                            .with_priority(1),
+                    .child(
+                        Menu::new(
+                            "pr-date-popup",
+                            div().top_full().left_0().mt_1(),
+                            date_open.then(|| motion::body(cx, |this, cx| this.date_popup(cx))),
                         )
-                    }),
+                        .over_web(),
+                    ),
             )
             .child(
                 h_flex()
@@ -544,94 +627,14 @@ impl ProjectView {
                         };
                         cx.notify();
                     }))
-                    .when(author_open, |d| {
-                        let current = self.pr_author_filter.clone();
-                        d.child(
-                            deferred(
-                                div().absolute().top_full().right_0().mt_1().child(
-                                    v_flex()
-                                        .id("pr-author-menu")
-                                        .occlude()
-                                        .w(px(196.))
-                                        .max_h(px(260.))
-                                        .overflow_y_scroll()
-                                        .p_1()
-                                        .rounded_lg()
-                                        .border_1()
-                                        .border_color(style::border())
-                                        .bg(style::panel())
-                                        .shadow_lg()
-                                        .text_color(style::text())
-                                        .child(
-                                            h_flex()
-                                                .id("pa-all")
-                                                .gap_2()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_md()
-                                                .text_xs()
-                                                .cursor_pointer()
-                                                .text_color(if current.is_none() { style::text() } else { style::muted() })
-                                                .when(current.is_none(), |d| d.bg(style::panel_hover()))
-                                                .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-                                                .child(
-                                                    div()
-                                                        .w(px(12.))
-                                                        .flex_none()
-                                                        .when(current.is_none(), |d| d.child(icons::ui("check", px(11.), style::text()))),
-                                                )
-                                                .child("All authors")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.pr_author_filter = None;
-                                                    this.pr_filter_menu = None;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .when(authors.is_empty(), |d| {
-                                            d.child(div().px_2().py_1().text_xs().text_color(style::faint()).child("No authors"))
-                                        })
-                                        .children(authors.into_iter().map(|(login, count)| {
-                                            let selected = current.as_deref() == Some(login.as_str());
-                                            let target = login.clone();
-                                            h_flex()
-                                                .id(SharedString::from(format!("pa-{login}")))
-                                                .gap_2()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_md()
-                                                .text_xs()
-                                                .cursor_pointer()
-                                                .text_color(if selected { style::text() } else { style::muted() })
-                                                .when(selected, |d| d.bg(style::panel_hover()))
-                                                .hover(|d| d.bg(style::panel_hover()).text_color(style::text()))
-                                                .child(
-                                                    div()
-                                                        .w(px(12.))
-                                                        .flex_none()
-                                                        .when(selected, |d| d.child(icons::ui("check", px(11.), style::text()))),
-                                                )
-                                                .child(div().flex_1().min_w_0().truncate().child(login))
-                                                .child(div().flex_none().text_color(style::faint()).child(count.to_string()))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.pr_author_filter = Some(target.clone());
-                                                    this.pr_filter_menu = None;
-                                                    cx.notify();
-                                                }))
-                                        }))
-                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                            if this.pr_filter_menu == Some(PrFilterMenu::Author) {
-                                                this.pr_filter_menu = None;
-                                                this.pr_filter_closed = Some(Instant::now());
-                                                cx.notify();
-                                            }
-                                        })),
-                                ),
-                            )
-                            .with_priority(1),
+                    .child(
+                        Menu::new(
+                            "pr-author-popup",
+                            div().top_full().right_0().mt_1(),
+                            author_open.then(|| motion::body(cx, |this, cx| this.author_popup(cx))),
                         )
-                    }),
+                        .over_web(),
+                    ),
             )
             .child(
                 div()
@@ -739,9 +742,14 @@ impl ProjectView {
                     cx.notify();
                 }))
                 // Pegado a la derecha: la columna es angosta y está al borde de la ventana.
-                .when(menu_open, |d| {
-                    d.child(deferred(div().absolute().top_full().right_0().mt_1().child(self.agent_menu_for_pr(number, cx))).with_priority(1))
-                })
+                .child(
+                    Menu::new(
+                        "pr-session-popup",
+                        div().top_full().right_0().mt_1(),
+                        menu_open.then(|| motion::body(cx, move |this, cx| this.agent_menu_for_pr(number, cx))),
+                    )
+                    .over_web(),
+                )
                 .into_any_element(),
         };
         let merge = (!merging && !pr.is_draft).then(|| {

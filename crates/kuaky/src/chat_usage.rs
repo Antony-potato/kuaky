@@ -82,7 +82,14 @@ impl ChatView {
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_meter(meter, cx)))
             .child(face)
             // Sale encima, alineado a la derecha: el botón está al borde de la caja.
-            .when(open, |d| d.child(deferred(div().absolute().bottom_full().right_0().mb_2().child(self.meter_panel(meter, cx))).with_priority(1)))
+            .child(
+                Menu::new(
+                    "meter-popup",
+                    div().bottom_full().right_0().mb_2(),
+                    open.then(|| motion::body(cx, move |this, cx| this.meter_panel(meter, cx))),
+                )
+                .up(),
+            )
             .into_any_element()
     }
 

@@ -117,7 +117,7 @@ impl ChatView {
             Some(branch) => ("git-branch", branch.clone()),
             None => ("folder", self.folder_name()),
         };
-        let menu = open.then(|| self.place_menu(cx));
+        let menu = open.then(|| motion::body(cx, |this, cx| this.place_menu(cx)));
         h_flex()
             .px_6()
             .pb_1p5()
@@ -160,10 +160,7 @@ impl ChatView {
                     })
                     .child(crate::icons::ui("chevron-down", px(11.), style::faint()))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(MENU, cx)))
-                    .when_some(menu, |d, menu| {
-                        let menu = anchored().snap_to_window_with_margin(px(8.)).child(menu);
-                        d.child(deferred(div().absolute().top(px(26.)).left_0().child(menu)).with_priority(1))
-                    }),
+                    .child(Menu::new("place-popup", div().top(px(26.)).left_0(), menu).snap(Anchor::TopLeft)),
             )
             .when_some(self.pr, |d, (n, conflicts)| {
                 d.child(

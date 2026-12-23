@@ -190,6 +190,44 @@ impl ConflictView {
     }
 }
 
+impl ConflictView {
+    fn agent_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let agents = self.agents.clone();
+        h_flex()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(style::border())
+            .bg(style::panel())
+            .child(div().text_xs().text_color(style::muted()).child("Choose agent to resolve conflicts:"))
+            .children(agents.into_iter().map(|h| {
+                h_flex()
+                    .id(SharedString::from(format!("resolve-agent-{}", h.key())))
+                    .px_2()
+                    .py_1()
+                    .gap_1p5()
+                    .rounded_md()
+                    .text_xs()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(style::border())
+                    .bg(style::bg())
+                    .hover(|d| d.bg(style::panel_hover()))
+                    .when_some(h.agent(), |d, a| d.child(icons::logo(icons::agent(a), px(14.))))
+                    .child(h.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.agent_picker_open = false;
+                        let files = this.unresolved_files();
+                        cx.emit(ConflictEvent::ResolveWithAgent { harness: h, files });
+                        cx.notify();
+                    }))
+            }))
+            .into_any_element()
+    }
+}
+
 impl Render for ConflictView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let unresolved_count = self.files.iter().filter(|f| f.remaining_markers > 0).count();
@@ -301,42 +339,10 @@ impl Render for ConflictView {
                             })),
                     ),
             )
-            .when(self.agent_picker_open, |d| {
-                let agents = self.agents.clone();
-                d.child(
-                    h_flex()
-                        .px_3()
-                        .py_2()
-                        .gap_2()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(style::border())
-                        .bg(style::panel())
-                        .child(div().text_xs().text_color(style::muted()).child("Choose agent to resolve conflicts:"))
-                        .children(agents.into_iter().map(|h| {
-                            h_flex()
-                                .id(SharedString::from(format!("resolve-agent-{}", h.key())))
-                                .px_2()
-                                .py_1()
-                                .gap_1p5()
-                                .rounded_md()
-                                .text_xs()
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(style::border())
-                                .bg(style::bg())
-                                .hover(|d| d.bg(style::panel_hover()))
-                                .when_some(h.agent(), |d, a| d.child(icons::logo(icons::agent(a), px(14.))))
-                                .child(h.label())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.agent_picker_open = false;
-                                    let files = this.unresolved_files();
-                                    cx.emit(ConflictEvent::ResolveWithAgent { harness: h, files });
-                                    cx.notify();
-                                }))
-                        })),
-                )
-            })
+            .child(crate::motion::Unroll::new(
+                "agent-picker",
+                self.agent_picker_open.then(|| crate::motion::body(cx, |this, cx| this.agent_picker(cx))),
+            ))
             .when_some(self.status_message.clone(), |d, (msg, is_err)| {
                 d.child(
                     div()

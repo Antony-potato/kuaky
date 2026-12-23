@@ -10,6 +10,7 @@
 //! - editar un mensaje anterior crea una versión nueva sin perder la anterior;
 //! - antes de cada turno se guarda un punto de restauración del código.
 
+use crate::motion::{self, Menu};
 use crate::style;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::text::{TextView, TextViewState};
@@ -1867,7 +1868,7 @@ impl ChatView {
     // ── Render ─────────────────────────────────────────────────────────
 
     /// Ancho máximo de la conversación (columna centrada, como la app de Claude).
-    const COLUMN: f32 = 820.;
+    pub(crate) const COLUMN: f32 = 820.;
 
     fn render_turn(&self, ti: usize, turn: &Turn, live: bool, last: bool, cx: &mut Context<Self>) -> AnyElement {
         let mut col = v_flex().w_full().max_w(px(Self::COLUMN)).mx_auto().gap_3().pb_6();
@@ -2847,51 +2848,49 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Lista de valores de la opción abierta (sale encima de la caja).
-    fn config_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let opt = self.open_config.as_ref().and_then(|id| self.config.iter().find(|o| &o.id == id))?.clone();
-        Some(
-            v_flex()
-                .id("config-menu")
-                .occlude()
-                .w(px(300.))
-                .max_h(px(420.))
-                .overflow_y_scroll()
-                .p_1()
-                .shadow_lg()
-                .rounded_lg()
-                .border_1()
-                .border_color(style::border())
-                .bg(style::panel())
-                .child(div().px_2().py_1().text_xs().text_color(style::faint()).child(opt.name.clone()))
-                .children(opt.options.iter().map(|v| {
-                    let selected = v.value == opt.current;
-                    let (id, value) = (opt.id.clone(), v.value.clone());
-                    h_flex()
-                        .id(SharedString::from(format!("cfgv-{}-{}", opt.id, v.value)))
-                        .px_2()
-                        .py_1()
-                        .gap_2()
-                        .items_start()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(style::panel_hover()))
-                        .child(div().w(px(14.)).pt_0p5().when(selected, |d| d.child(crate::icons::ui("check", px(12.), style::text()))))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().text_sm().child(v.name.clone()))
-                                .when_some(v.description.clone(), |d, desc| d.child(div().text_xs().text_color(style::faint()).whitespace_normal().child(desc))),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_config(id.clone(), value.clone(), cx)))
-                }))
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.config_closed = this.open_config.take().map(|id| (id, Instant::now()));
-                    cx.notify();
-                }))
-                .into_any_element(),
-        )
+    /// Lista de valores de la opción `id` (sale encima de la caja).
+    fn config_menu(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let Some(opt) = self.config.iter().find(|o| o.id == id).cloned() else { return div().into_any_element() };
+        v_flex()
+            .id("config-menu")
+            .occlude()
+            .w(px(300.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .p_1()
+            .shadow_lg()
+            .rounded_lg()
+            .border_1()
+            .border_color(style::border())
+            .bg(style::panel())
+            .child(div().px_2().py_1().text_xs().text_color(style::faint()).child(opt.name.clone()))
+            .children(opt.options.iter().map(|v| {
+                let selected = v.value == opt.current;
+                let (id, value) = (opt.id.clone(), v.value.clone());
+                h_flex()
+                    .id(SharedString::from(format!("cfgv-{}-{}", opt.id, v.value)))
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_start()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(style::panel_hover()))
+                    .child(div().w(px(14.)).pt_0p5().when(selected, |d| d.child(crate::icons::ui("check", px(12.), style::text()))))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().child(v.name.clone()))
+                            .when_some(v.description.clone(), |d, desc| d.child(div().text_xs().text_color(style::faint()).whitespace_normal().child(desc))),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_config(id.clone(), value.clone(), cx)))
+            }))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.config_closed = this.open_config.take().map(|id| (id, Instant::now()));
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     /// Agente de este chat, si es uno cuyos límites de plan conoce kuaky.

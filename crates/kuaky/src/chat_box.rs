@@ -198,7 +198,10 @@ impl ChatView {
                 }
                 let value = opt.options.iter().find(|v| v.value == opt.current).map(|v| v.name.clone()).unwrap_or_else(|| opt.current.clone());
                 let open = self.open_config.as_deref() == Some(opt.id.as_str());
-                let menu = if open { self.config_menu(cx) } else { None };
+                let menu = open.then(|| {
+                    let id = opt.id.clone();
+                    motion::body(cx, move |this, cx| this.config_menu(&id, cx))
+                });
                 h_flex()
                     .id(SharedString::from(format!("cfg-{}", opt.id)))
                     .relative()
@@ -217,9 +220,7 @@ impl ChatView {
                     .child(crate::icons::ui("chevron-down", px(11.), style::faint()))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(&id, cx)))
                     // La lista sale encima de su botón, flotando sobre el chat.
-                    .when_some(menu, |d, menu| {
-                        d.child(deferred(div().absolute().bottom_full().right_0().mb_1().child(menu)).with_priority(1))
-                    })
+                    .child(Menu::new("config-popup", div().bottom_full().right_0().mb_1(), menu).up())
                     .into_any_element()
             })
             .collect()

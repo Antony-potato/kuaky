@@ -38,7 +38,7 @@ impl ChatView {
             label.push_str(&format!(" · {}", current_name(e)));
         }
         let tip = if self.pending_agent.is_some() { "Switches when this turn ends" } else { "Agent, model and effort" };
-        let menu = open.then(|| self.picker_menu(switchable, cx));
+        let menu = open.then(|| motion::body(cx, move |this, cx| this.picker_menu(switchable, cx)));
         Some(
             h_flex()
                 .id("chat-picker")
@@ -59,10 +59,7 @@ impl ChatView {
                 .child(crate::icons::ui("chevron-down", px(11.), style::faint()))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(PICKER, cx)))
                 // Pegado a la derecha del botón, sin salirse de la ventana.
-                .when_some(menu, |d, menu| {
-                    let menu = anchored().anchor(Anchor::BottomRight).snap_to_window_with_margin(px(8.)).child(menu);
-                    d.child(deferred(div().absolute().top(px(-4.)).right_0().child(menu)).with_priority(1))
-                })
+                .child(Menu::new("picker-popup", div().top(px(-4.)).right_0(), menu).up().snap(Anchor::BottomRight))
                 .into_any_element(),
         )
     }
