@@ -7,7 +7,8 @@
 //! cada cambio), dentro de las carpetas permitidas; no ofrece terminal: el
 //! agente ejecuta sus comandos por su cuenta y kuaky muestra lo que hace.
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -20,6 +21,9 @@ use std::{
     },
     time::Duration,
 };
+
+mod processes;
+pub use processes::close_all;
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
@@ -99,6 +103,8 @@ pub struct AgentCapabilities {
     pub list_sessions: bool,
     pub image: bool,
     pub embedded_context: bool,
+    /// Acepta mensajes dentro del turno en curso (`_session/steering`).
+    pub steering: bool,
 }
 
 /// Servidor MCP (stdio) que el cliente ofrece a la sesión: el agente lo lanza
@@ -143,13 +149,15 @@ impl PromptBlock {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Location {
     pub path: String,
     pub line: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ToolCall {
     pub id: String,
     pub title: Option<String>,
@@ -173,6 +181,8 @@ pub struct ToolCall {
     pub output_delta: Option<String>,
     /// Código de salida del comando (`_meta.terminal_exit`).
     pub exit_code: Option<i64>,
+    /// Carpeta donde corre, según lo que se le pidió (`rawInput`): puede ser relativa.
+    pub folder: Option<String>,
 }
 
 impl ToolCall {
@@ -181,20 +191,20 @@ impl ToolCall {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileDiff {
     pub path: String,
     pub old_text: Option<String>,
     pub new_text: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanEntry {
     pub content: String,
     pub status: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionRequest {
     /// Id JSON-RPC para responder.
     pub request_id: Value,
@@ -202,7 +212,7 @@ pub struct PermissionRequest {
     pub options: Vec<PermissionOption>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionOption {
     pub id: String,
     pub name: String,
@@ -210,11 +220,30 @@ pub struct PermissionOption {
     pub kind: String,
 }
 
+/// El agente contestó la petición con un error (no es lo mismo que no contestar a tiempo).
+#[derive(Debug)]
+pub struct AgentError(String);
+
+impl std::fmt::Display for AgentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+impl AgentError {
+    /// El agente no tiene lo que se le pidió (p. ej. la sesión de `session/load`).
+    pub fn not_found(&self) -> bool {
+        self.0.to_lowercase().contains("not found")
+    }
+}
+
 type Pending = Arc<Mutex<HashMap<u64, flume::Sender<Result<Value, String>>>>>;
 
 pub struct Client {
     stdin: Arc<Mutex<ChildStdin>>,
-    child: Mutex<Child>,
+    child: Arc<Mutex<Child>>,
     next_id: AtomicU64,
     pending: Pending,
     events: flume::Receiver<Event>,
@@ -247,9 +276,9 @@ impl Client {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        let mut child = cmd.spawn().with_context(|| format!("no se pudo iniciar {}", program.display()))?;
-        let stdin = Arc::new(Mutex::new(child.stdin.take().context("sin stdin")?));
-        let stdout = child.stdout.take().context("sin stdout")?;
+        let child = processes::start(&mut cmd).with_context(|| format!("no se pudo iniciar {}", program.display()))?;
+        let stdin = Arc::new(Mutex::new(child.lock().unwrap().stdin.take().context("sin stdin")?));
+        let stdout = child.lock().unwrap().stdout.take().context("sin stdout")?;
         let pending: Pending = Arc::default();
         let (tx, rx) = flume::unbounded();
         let roots: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(vec![cwd.to_path_buf()]));
@@ -280,7 +309,7 @@ impl Client {
 
         let mut client = Client {
             stdin,
-            child: Mutex::new(child),
+            child,
             next_id: AtomicU64::new(1),
             pending,
             events: rx,
@@ -316,6 +345,7 @@ impl Client {
             list_sessions: caps.pointer("/sessionCapabilities/list").is_some(),
             image: caps.pointer("/promptCapabilities/image").and_then(Value::as_bool).unwrap_or(false),
             embedded_context: caps.pointer("/promptCapabilities/embeddedContext").and_then(Value::as_bool).unwrap_or(false),
+            steering: init.pointer("/_meta/steering/supported").and_then(Value::as_bool).unwrap_or(false),
         };
         Ok(client)
     }
@@ -369,7 +399,7 @@ impl Client {
         let rx = self.start_request(method, params)?;
         match rx.recv_timeout(timeout) {
             Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => Err(anyhow!("{method}: {e}")),
+            Ok(Err(e)) => Err(AgentError(format!("{method}: {e}")).into()),
             Err(_) => bail!("{method}: el agente no respondió a tiempo"),
         }
     }
@@ -461,6 +491,20 @@ impl Client {
         Ok(())
     }
 
+    /// Agrega un mensaje al turno en curso sin detenerlo (extensión `_session/steering`
+    /// de los adaptadores de Claude y Codex). `false`: ya no había turno y el agente
+    /// no lo tomó; hay que mandarlo como mensaje normal.
+    pub fn steer(&self, session: &str, blocks: &[PromptBlock]) -> anyhow::Result<bool> {
+        let prompt: Vec<Value> = blocks.iter().map(PromptBlock::to_json).collect();
+        let params = json!({ "sessionId": session, "prompt": prompt, "_meta": { "steering": { "idleBehavior": "promptRequired" } } });
+        let reply = self.request("_session/steering", params, Duration::from_secs(30))?;
+        match reply.get("outcome").and_then(Value::as_str) {
+            Some("injected") => Ok(true),
+            Some("promptRequired") => Ok(false),
+            other => bail!("the agent did not take it ({})", other.unwrap_or("no answer")),
+        }
+    }
+
     /// Detiene el turno en curso.
     pub fn cancel(&self, session: &str) -> anyhow::Result<()> {
         self.send(&json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session } }))
@@ -478,10 +522,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        processes::stop(self.child.clone());
     }
 }
 
@@ -664,6 +705,32 @@ pub fn parse_update(update: &Value) -> Option<Event> {
     }
 }
 
+/// Última carpeta a la que se mueve un comando: `cd X && …` o `git -C X …`.
+fn command_folder(command: &str) -> Option<String> {
+    command.split([';', '&', '|', '\n', '(']).rev().find_map(|part| {
+        let part = part.trim_start();
+        let rest = part.strip_prefix("cd ").or_else(|| part.strip_prefix("git -C "))?.trim_start();
+        let path = match rest.chars().next()? {
+            quote @ ('"' | '\'') => rest[1..].split(quote).next()?,
+            _ => rest.split_whitespace().next()?,
+        };
+        (path.starts_with('/') || path.contains("worktrees/")).then(|| path.to_string())
+    })
+}
+
+/// Carpeta de trabajo de una herramienta. Cada agente la nombra a su modo.
+fn input_folder(input: &Value, tool: Option<&str>) -> Option<String> {
+    let text = |keys: &[&str]| keys.iter().find_map(|k| input.get(k)?.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+    if tool == Some("EnterWorktree") {
+        return text(&["path"]).or_else(|| text(&["name"]).map(|name| format!(".claude/worktrees/{name}")));
+    }
+    let command = text(&["command", "CommandLine", "cmd"]).or_else(|| {
+        // Codex: `["bash", "-lc", "cd x && …"]`.
+        input.get("command")?.as_array()?.last()?.as_str().map(str::to_string)
+    });
+    command.as_deref().and_then(command_folder).or_else(|| text(&["cwd", "Cwd", "workdir", "working_directory"]))
+}
+
 fn parse_tool_call(v: &Value) -> ToolCall {
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     let mut call = ToolCall {
@@ -697,6 +764,7 @@ fn parse_tool_call(v: &Value) -> ToolCall {
     call.output = data("terminal_output");
     call.output_delta = data("terminal_output_delta").filter(|d| !d.is_empty());
     call.exit_code = v.pointer("/_meta/terminal_exit/exit_code").and_then(Value::as_i64);
+    call.folder = v.get("rawInput").and_then(|input| input_folder(input, call.tool_name.as_deref()));
     if let Some(items) = v.get("content").and_then(Value::as_array) {
         let mut texts = Vec::new();
         for item in items {
@@ -896,5 +964,28 @@ mod unit {
         let root = std::env::temp_dir();
         assert!(within(&[root.clone()], &root.join("x/new.txt")));
         assert!(!within(&[root.join("only-here")], Path::new("/etc/hosts")));
+    }
+
+    #[test]
+    fn finds_the_folder_a_tool_works_in() {
+        let folder = |tool: Option<&str>, input: Value| input_folder(&input, tool);
+        let bash = |command: &str| folder(None, json!({ "command": command }));
+        assert_eq!(bash("cd /p/app && git status").as_deref(), Some("/p/app"));
+        assert_eq!(bash("cd /p/app && git worktree add -b x .claude/worktrees/x && cd .claude/worktrees/x && ls").as_deref(), Some(".claude/worktrees/x"));
+        assert_eq!(bash("cd \"/p/my app\" && ls").as_deref(), Some("/p/my app"));
+        assert_eq!(bash("git -C /p/b log | head").as_deref(), Some("/p/b"));
+        assert_eq!(bash("cd src && ls; echo abcd /x; cd $MAIN"), None);
+        // Codex manda la carpeta aparte; el comando manda si se mueve a otra.
+        assert_eq!(folder(None, json!({ "command": ["bash", "-lc", "ls"], "cwd": "/p/c" })).as_deref(), Some("/p/c"));
+        assert_eq!(folder(None, json!({ "command": ["bash", "-lc", "cd /p/d && ls"], "cwd": "/p/c" })).as_deref(), Some("/p/d"));
+        assert_eq!(folder(None, json!({ "CommandLine": "ls", "Cwd": "/p/e" })).as_deref(), Some("/p/e"));
+        assert_eq!(folder(Some("EnterWorktree"), json!({ "name": "fix" })).as_deref(), Some(".claude/worktrees/fix"));
+        assert_eq!(folder(None, json!({ "file_path": "/p/a.rs" })), None);
+    }
+
+    #[test]
+    fn knows_when_a_session_is_gone() {
+        assert!(AgentError("session/load: Resource not found".into()).not_found());
+        assert!(!AgentError("session/load: Authentication required".into()).not_found());
     }
 }

@@ -137,3 +137,33 @@ fn passes_mcp_servers_to_the_session() {
     let session = client.new_session(&std::env::temp_dir()).unwrap();
     assert_eq!(session, "mcp:echo:/bin/kuaky:KUAKY_SESSION:mcp__echo");
 }
+
+#[test]
+fn a_missing_session_is_an_answer_not_a_timeout() {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_agent.py");
+    let client = Client::spawn(&PathBuf::from("python3"), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
+    let err = client.load_session(&std::env::temp_dir(), "perdida").unwrap_err();
+    assert!(err.is::<kuaky_acp::AgentError>(), "{err:#}");
+}
+
+#[test]
+fn steers_the_running_turn_and_says_when_there_is_none() {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/mock_agent.py");
+    let client = Client::spawn(&PathBuf::from("python3"), &[script.to_string_lossy().into_owned()], &std::env::temp_dir(), &[]).unwrap();
+    assert!(client.capabilities.steering);
+    let session = client.new_session(&std::env::temp_dir()).unwrap();
+    let say = |t: &str| [kuaky_acp::PromptBlock::Text(t.into())];
+    assert!(!client.steer(&session, &say("hola")).unwrap(), "sin turno no lo toma");
+    client.prompt(&session, "[slow] trabaja").unwrap();
+    assert!(client.steer(&session, &say("usa tabs [finish]")).unwrap());
+    let events = client.events();
+    let mut text = String::new();
+    loop {
+        match events.recv_timeout(std::time::Duration::from_secs(10)).expect("el turno termina") {
+            Event::MessageChunk(t) => text.push_str(&t),
+            Event::TurnEnded(_) => break,
+            _ => {}
+        }
+    }
+    assert!(text.contains("Got it: usa tabs"), "{text}");
+}

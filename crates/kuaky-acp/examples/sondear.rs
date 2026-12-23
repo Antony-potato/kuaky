@@ -10,5 +10,6 @@ fn main() -> anyhow::Result<()> {
     println!("initialize ok en {:?}: {:?}", t.elapsed(), client.agent_name);
     let session = client.new_session(&cwd)?;
     println!("session/new ok en {:?}: {session}", t.elapsed());
+    kuaky_acp::close_all();
     Ok(())
 }
