@@ -162,13 +162,14 @@ impl ProjectView {
         let list = std::sync::Arc::new(list);
         let mut open: Vec<(String, Entity<ChatView>)> = Vec::new();
         let mut moved = false;
+        let mut branches = self.branches();
         for view in self.all_chats() {
             let (uid, workdir, pr) = {
                 let v = view.read(cx);
                 (v.uid.clone(), v.find_place(&self.git.worktrees), v.pr)
             };
             open.push((uid.clone(), view.clone()));
-            let place = self.branch_of(&workdir);
+            let place = branches.of(&workdir).map(str::to_string);
             let watching = pr.is_some_and(|(n, _)| self.watched_prs.get(&n).is_some_and(|w| w.uid == uid));
             view.update(cx, |v, cx| {
                 v.mentionables = list.clone();

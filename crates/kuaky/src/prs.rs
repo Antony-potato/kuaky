@@ -25,19 +25,45 @@ pub(crate) fn pr_numbers_in(text: &str) -> Vec<u64> {
     out
 }
 
+/// Rama de cada carpeta de trabajo (worktree o la carpeta principal), para una pasada
+/// sobre todas las sesiones. Cada carpeta se resuelve en el disco una sola vez: hacerlo
+/// por cada sesión y cada worktree eran 22 000 consultas y congelaba la ventana 250 ms.
+pub(super) struct Branches<'a, F = fn(&Path) -> PathBuf> {
+    /// Las rutas ya son reales (`Repo::worktrees`).
+    trees: HashMap<&'a Path, Option<&'a str>>,
+    root: PathBuf,
+    branch: Option<&'a str>,
+    real: F,
+    known: HashMap<PathBuf, Option<&'a str>>,
+}
+
+impl<'a, F: Fn(&Path) -> PathBuf> Branches<'a, F> {
+    fn new(trees: &'a [Worktree], root: &Path, branch: Option<&'a str>, real: F) -> Self {
+        let trees = trees.iter().filter(|w| !w.main).map(|w| (w.path.as_path(), w.branch.as_deref())).collect();
+        Self { trees, root: real(root), branch, real, known: HashMap::new() }
+    }
+
+    pub(super) fn of(&mut self, cwd: &Path) -> Option<&'a str> {
+        if let Some(branch) = self.known.get(cwd) {
+            return *branch;
+        }
+        let real = (self.real)(cwd);
+        let branch = match self.trees.get(real.as_path()) {
+            Some(branch) => *branch,
+            None => self.branch.filter(|_| real == self.root),
+        };
+        self.known.insert(cwd.to_path_buf(), branch);
+        branch
+    }
+}
+
 impl ProjectView {
     pub(super) fn open_prs(&self) -> Vec<PullRequest> {
         self.git.prs.as_ref().and_then(|p| p.as_ref().ok()).cloned().unwrap_or_default()
     }
 
-    /// Rama de una carpeta de trabajo (worktree o la carpeta principal).
-    pub(super) fn branch_of(&self, cwd: &Path) -> Option<String> {
-        let canon = kuaky_git::real_path;
-        let cwd = canon(cwd);
-        if let Some(wt) = self.git.worktrees.iter().filter(|w| !w.main).find(|w| canon(&w.path) == cwd) {
-            return wt.branch.clone();
-        }
-        (cwd == canon(&self.root)).then(|| self.git.branch.clone()).flatten()
+    pub(super) fn branches(&self) -> Branches<'_> {
+        Branches::new(&self.git.worktrees, &self.root, self.git.branch.as_deref(), kuaky_git::real_path)
     }
 
     /// Sesión (viva o guardada en el mapa) → PR. Por rama de su carpeta, o por
@@ -46,19 +72,19 @@ impl ProjectView {
         let prs = self.open_prs();
         let default = self.git.default_branch.clone().unwrap_or_else(|| "main".into());
         let by_branch = |branch: &str| prs.iter().find(|p| p.head_ref_name == branch && branch != default).map(|p| p.number);
+        let mut branches = self.branches();
         let mut map: HashMap<String, u64> = HashMap::new();
         for tab in &self.tabs {
             match &tab.kind {
                 TabKind::Chat { view, .. } => {
                     let v = view.read(cx);
                     let mentioned = v.mentioned_prs.iter().rev().find(|n| prs.iter().any(|p| p.number == **n)).copied();
-                    if let Some(n) = mentioned.or_else(|| self.branch_of(&v.workdir).and_then(|b| by_branch(&b))) {
+                    if let Some(n) = mentioned.or_else(|| branches.of(&v.workdir).and_then(by_branch)) {
                         map.insert(v.uid.clone(), n);
                     }
                 }
                 TabKind::Terminal { view, cwd, worktree, harness, .. } if *harness != Harness::Shell => {
-                    let branch = worktree.clone().or_else(|| self.branch_of(cwd));
-                    if let Some(n) = branch.as_deref().and_then(by_branch) {
+                    if let Some(n) = worktree.as_deref().or_else(|| branches.of(cwd)).and_then(by_branch) {
                         map.insert(view.read(cx).uid.clone(), n);
                     }
                 }
@@ -72,7 +98,7 @@ impl ProjectView {
                 if map.contains_key(&s.uid) {
                     continue;
                 }
-                let by_cwd = (!s.cwd.is_empty()).then(|| self.branch_of(Path::new(&s.cwd)).and_then(|b| by_branch(&b))).flatten();
+                let by_cwd = (!s.cwd.is_empty()).then(|| branches.of(Path::new(&s.cwd)).and_then(by_branch)).flatten();
                 if let Some(n) = by_cwd.or(line_pr) {
                     map.insert(s.uid.clone(), n);
                 }
@@ -890,10 +916,34 @@ fn pr_matches_filters(
 
 #[cfg(test)]
 mod tests {
-    use super::{pr_authors, pr_matches_filters, pr_numbers_in, pr_session_prompt};
+    use super::{Branches, pr_authors, pr_matches_filters, pr_numbers_in, pr_session_prompt};
     use crate::project::DateFilter;
-    use kuaky_git::PullRequest;
-    use std::path::Path;
+    use kuaky_git::{PullRequest, Worktree};
+    use std::cell::Cell;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn each_folder_is_looked_up_on_disk_once() {
+        let tree = |path: &str, branch: Option<&str>, main| Worktree { path: path.into(), branch: branch.map(Into::into), main };
+        let mut trees = vec![tree("/private/tmp/app", Some("main"), true), tree("/private/tmp/loose", None, false)];
+        trees.extend((0..80).map(|i| tree(&format!("/private/tmp/wt/{i}"), Some(&format!("fix/{i}")), false)));
+        let lookups = Cell::new(0);
+        // Como en macOS: `/tmp` es un enlace a `/private/tmp`.
+        let real = |p: &Path| {
+            lookups.set(lookups.get() + 1);
+            p.strip_prefix("/tmp").map_or_else(|_| p.to_path_buf(), |rest| Path::new("/private/tmp").join(rest)) as PathBuf
+        };
+        let mut branches = Branches::new(&trees, Path::new("/tmp/app"), Some("main"), real);
+        for _ in 0..300 {
+            assert_eq!(branches.of(Path::new("/tmp/app")), Some("main"));
+            assert_eq!(branches.of(Path::new("/private/tmp/app")), Some("main"));
+            assert_eq!(branches.of(Path::new("/tmp/wt/7")), Some("fix/7"));
+            // HEAD separado, y una carpeta que no es del proyecto: sin rama.
+            assert_eq!(branches.of(Path::new("/tmp/loose")), None);
+            assert_eq!(branches.of(Path::new("/tmp/app/src")), None);
+        }
+        assert_eq!(lookups.get(), 6);
+    }
 
     fn sample_pr(number: u64, author: &str, updated_at: &str) -> PullRequest {
         let json = format!(
