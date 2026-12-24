@@ -113,9 +113,9 @@ fn output_within(cmd: &mut Command, limit: Duration) -> Option<(bool, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SignIn, login_command, output_within, read_sign_in};
+    use super::{SignIn, login_command, read_sign_in};
     use crate::project::Harness;
-    use std::{path::Path, time::Duration};
+    use std::path::Path;
 
     #[test]
     fn reads_what_each_agent_answers() {
@@ -133,13 +133,17 @@ mod tests {
 
     #[test]
     fn only_agents_that_can_be_asked_sign_in_here() {
-        assert_eq!(login_command(Harness::Claude, Path::new("/a/claude")).unwrap().trim_start_matches("& ").trim_matches('\''), "/a/claude auth login");
+        // En Windows la terminal es PowerShell: la ruta va entre comillas y con `&`.
+        let claude = if cfg!(windows) { "& '/a/claude' auth login" } else { "/a/claude auth login" };
+        assert_eq!(login_command(Harness::Claude, Path::new("/a/claude")).as_deref(), Some(claude));
         assert!(login_command(Harness::OpenCode, Path::new("/a/opencode")).is_none());
     }
 
     #[cfg(unix)]
     #[test]
     fn an_agent_that_never_answers_does_not_hang_kuaky() {
+        use super::output_within;
+        use std::time::Duration;
         let quick = output_within(std::process::Command::new("sh").args(["-c", "echo hola; exit 1"]), Duration::from_secs(5));
         assert_eq!(quick, Some((false, "hola\n".into())));
         assert_eq!(output_within(std::process::Command::new("sleep").arg("30"), Duration::from_millis(120)), None);
