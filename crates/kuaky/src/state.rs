@@ -47,6 +47,17 @@ pub struct State {
     /// Left sidebar folded into a thin rail.
     #[serde(default)]
     pub left_collapsed: bool,
+    /// Ya pasó por la bienvenida, o la saltó.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub welcomed: bool,
+}
+
+impl State {
+    /// Nadie ha usado kuaky en esta computadora: toca la bienvenida. Quien actualiza desde una
+    /// versión que no la tenía ya abrió algún proyecto, y no la ve.
+    pub fn is_first_run(&self) -> bool {
+        !self.welcomed && self.recent.is_empty() && self.open.is_empty() && self.last_open.is_none() && self.projects.is_empty()
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
@@ -381,6 +392,16 @@ mod tests {
         assert_eq!(now.open, [r"C:\p\app", r"\\?\UNC\nas\app"]);
         assert!(now.projects.contains_key(r"C:\p\app"));
         assert_eq!(plain_paths(json.clone(), false), json);
+    }
+
+    #[test]
+    fn only_a_brand_new_user_is_welcomed() {
+        assert!(State::default().is_first_run());
+        let mut old: State = serde_json::from_str(r#"{"recent": [{"path": "/p/app", "opened": 1}]}"#).unwrap();
+        assert!(!old.is_first_run(), "actualizó desde una versión sin bienvenida");
+        old = State { welcomed: true, ..Default::default() };
+        let again: State = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(!again.is_first_run(), "la saltó: no vuelve a salir");
     }
 
     #[test]

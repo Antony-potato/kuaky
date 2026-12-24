@@ -8,13 +8,14 @@ use crate::project::{OpenBrowser, ProjectView, SearchProject};
 use crate::settings::{SettingsEvent, SettingsView};
 use crate::state;
 use crate::style;
+use crate::welcome::{WelcomeEvent, WelcomeView};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{TitleBar, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
 
-actions!(kuaky, [Quit, GoHome, OpenFolder, OpenSettings, Hide, HideOthers, ShowAll, Minimize, Zoom, OpenRepo, NextProject, PrevProject, CloseProject, OpenPalette]);
+actions!(kuaky, [Quit, GoHome, OpenFolder, OpenSettings, Hide, HideOthers, ShowAll, Minimize, Zoom, OpenRepo, NextProject, PrevProject, CloseProject, OpenPalette, Welcome]);
 
 const REPO_URL: &str = "https://github.com/Antony-potato/kuaky";
 
@@ -118,7 +119,7 @@ fn set_menus(cx: &mut App) {
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Zoom", Zoom),
         ]),
-        Menu::new("Help").items([MenuItem::action("kuaky Repository", OpenRepo)]),
+        Menu::new("Help").items([MenuItem::action("Welcome to kuaky", Welcome), MenuItem::action("kuaky Repository", OpenRepo)]),
     ]);
 }
 
@@ -133,6 +134,8 @@ pub struct KuakyApp {
     settings: Held<Entity<SettingsView>>,
     /// Buscador ⌘K abierto.
     palette: Option<(Entity<Palette>, Subscription)>,
+    /// La bienvenida, encima de todo mientras dure.
+    welcome: Option<(Entity<WelcomeView>, Subscription)>,
     /// Memoria de kuaky y sus agentes (se mide cada 5 s).
     memory: Option<crate::memory::Usage>,
     _subscriptions: Vec<Subscription>,
@@ -163,7 +166,9 @@ impl KuakyApp {
         // Al cerrarse algo que tenía el teclado (buscar archivo, renombrar…) nadie se quedaba
         // con él y los atajos dejaban de servir hasta hacer clic.
         let lost = cx.on_focus_lost(window, |this, window, cx| {
-            if let Some(settings) = this.settings.as_ref() {
+            if let Some((welcome, _)) = &this.welcome {
+                welcome.update(cx, |w, cx| w.focus(window, cx));
+            } else if let Some(settings) = this.settings.as_ref() {
                 settings.update(cx, |s, cx| s.focus(window, cx));
             } else if this.palette.is_none() {
                 this.focus_project(window, cx);
@@ -176,14 +181,18 @@ impl KuakyApp {
             project_subs: Vec::new(),
             settings: Default::default(),
             palette: None,
+            welcome: None,
             memory: None,
             _subscriptions: vec![sub, obs, appearance, lost],
         };
         this.watch_memory(cx);
         this.watch_tools(window, cx);
-        let capture = std::env::var_os("KUAKY_SCREENSHOT").is_some();
+        // `KUAKY_DEMO_WELCOME=real` arranca como la app instalada: con lo guardado, o la bienvenida.
+        let capture = std::env::var_os("KUAKY_SCREENSHOT").is_some() && std::env::var_os("KUAKY_DEMO_WELCOME").is_none_or(|w| w != "real");
         if let Some(path) = std::env::args().nth(1).map(PathBuf::from).filter(|p| p.is_dir()) {
             this.open_project(path, window, cx);
+        } else if !capture && state::get(cx).is_first_run() {
+            this.show_welcome(window, cx);
         } else if !capture {
             // Reopen the projects that were open when kuaky was closed.
             let saved = state::get(cx).clone();
@@ -225,6 +234,9 @@ impl KuakyApp {
                 })
                 .detach();
             }
+            if std::env::var("KUAKY_DEMO_WELCOME").is_ok_and(|w| w != "real") {
+                this.show_welcome(window, cx);
+            }
             if std::env::var("KUAKY_DEMO_SETTINGS").is_ok() {
                 this.toggle_settings(window, cx);
             }
@@ -242,17 +254,46 @@ impl KuakyApp {
     #[cfg(feature = "screenshot")]
     fn schedule_motion(steps: String, window: &mut Window, cx: &mut Context<Self>) {
         const FRAMES: u32 = 10;
+        // La bienvenida dura más: se mira completa con los mismos cuadros.
+        let whole = if std::env::var_os("KUAKY_DEMO_WELCOME").is_some() { crate::motion::VOYAGE * 14 / 10 } else { crate::motion::NORMAL };
         let Some(dir) = std::env::var_os("KUAKY_SCREENSHOT").map(PathBuf::from) else { return };
         let slow: u32 = std::env::var("KUAKY_DEMO_SLOW").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-        let every = crate::motion::NORMAL * slow / FRAMES;
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_secs(7)).await;
-            let mut shots = Vec::new();
+            let (mut shots, mut draws) = (Vec::new(), Vec::new());
             for (n, step) in steps.split(',').enumerate() {
                 let (step, frames) = step.strip_suffix('+').map_or((step, FRAMES + 2), |s| (s, 3));
+                let every = if step == "skip" { crate::welcome::EXIT } else { whole } * slow / FRAMES;
+                let key = step.strip_prefix("key-").and_then(|k| Keystroke::parse(k.to_string().leak()).ok());
+                let click = step.strip_prefix("click-").and_then(|p| p.split_once(':')).and_then(|(x, y)| Some(point(px(x.parse().ok()?), px(y.parse().ok()?))));
                 this.update_in(cx, |this, window, cx| match step {
                     "settings" => this.toggle_settings(window, cx),
                     "palette" => this.toggle_palette(window, cx),
+                    "welcome" => this.show_welcome(window, cx),
+                    // `key-down`: una tecla de verdad, con quien tenga el teclado.
+                    _ if key.is_some() => {
+                        if let Some(key) = key {
+                            window.defer(cx, move |window, cx| {
+                                window.dispatch_keystroke(key, cx);
+                            });
+                        }
+                    }
+                    // `click-300:400`: un clic de verdad en ese punto de la ventana.
+                    _ if click.is_some() => {
+                        if let Some(position) = click {
+                            window.defer(cx, move |window, cx| {
+                                let (button, modifiers, click_count) = (MouseButton::Left, Modifiers::default(), 1);
+                                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+                                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false }), cx);
+                                window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
+                            });
+                        }
+                    }
+                    _ if this.welcome.is_some() => {
+                        if let Some((w, _)) = &this.welcome {
+                            w.update(cx, |w, cx| w.demo_motion(step, window, cx));
+                        }
+                    }
                     _ => {
                         if let Some(p) = this.current().cloned() {
                             p.update(cx, |p, cx| p.demo_motion(step, window, cx));
@@ -263,7 +304,9 @@ impl KuakyApp {
                 for f in 0..frames {
                     let shot = cx.update(|window, cx| {
                         window.refresh();
+                        let start = std::time::Instant::now();
                         window.draw(cx).clear(cx);
+                        draws.push(start.elapsed());
                         window.render_to_image()
                     });
                     if let Ok(Ok(img)) = shot {
@@ -271,6 +314,10 @@ impl KuakyApp {
                     }
                     cx.background_executor().timer(every).await;
                 }
+            }
+            draws.sort();
+            if let (Some(half), Some(most)) = (draws.get(draws.len() / 2), draws.last()) {
+                tracing::info!(?half, ?most, "lo que tarda en armarse un cuadro");
             }
             let save = move || shots.into_iter().for_each(|(path, img)| drop(img.save(path)));
             cx.background_executor().spawn(async move { save() }).await;
@@ -407,6 +454,7 @@ impl KuakyApp {
     }
 
     fn open_project(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_welcome(cx);
         let path = kuaky_git::real_path(&path);
         if let Some(i) = self.index_of(&path, cx) {
             self.activate(Some(i), window, cx);
@@ -436,10 +484,61 @@ impl KuakyApp {
     }
 
     fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_welcome(cx);
         self.activate(None, window, cx);
     }
 
+    /// La primera vez, o desde Help → Welcome to kuaky.
+    fn show_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.welcome.is_some() {
+            return;
+        }
+        self.palette = None;
+        self.close_settings(window, cx);
+        let home = self.home.clone();
+        let view = cx.new(|cx| WelcomeView::new(home, window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _, ev: &WelcomeEvent, window, cx| match ev {
+            WelcomeEvent::Skip => {
+                this.close_welcome(cx);
+                this.focus_project(window, cx);
+            }
+            WelcomeEvent::Start { folder, harness, message } => {
+                // El proyecto se arma antes de quitar el cartel: así sale parejo.
+                this.open_project(folder.clone(), window, cx);
+                if let Some(project) = this.current().cloned() {
+                    project.update(cx, |p, cx| p.start_with(*harness, message.clone(), window, cx));
+                }
+            }
+        });
+        self.welcome = Some((view, sub));
+        cx.notify();
+    }
+
+    fn close_welcome(&mut self, cx: &mut Context<Self>) {
+        let Some((view, _)) = &self.welcome else { return };
+        let view = view.clone();
+        view.update(cx, |w, cx| w.leave(cx));
+        state::update(cx, |s| s.welcomed = true);
+        let wait = if cx.reduce_motion() { std::time::Duration::ZERO } else { crate::motion::paced(crate::welcome::EXIT) };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                if this.welcome.as_ref().is_some_and(|(w, _)| *w == view) {
+                    this.welcome = None;
+                    // El cursor de escribir vuelve a ser el del tema.
+                    crate::theme::apply(None, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.welcome.is_some() {
+            return;
+        }
         if self.settings.is_some() {
             self.close_settings(window, cx);
             return;
@@ -469,6 +568,9 @@ impl KuakyApp {
     }
 
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.welcome.is_some() {
+            return;
+        }
         if self.palette.is_some() {
             self.close_palette(window, cx);
             return;
@@ -486,6 +588,7 @@ impl KuakyApp {
         entries.push(Entry::action("folder-open", "Open folder…", "", Run::OpenFolder));
         entries.push(Entry::action("house", "Home", "", Run::Home));
         entries.push(Entry::action("settings", "Settings", "", Run::Settings));
+        entries.push(Entry::action("bot", "Welcome to kuaky", "", Run::Welcome));
         let shown = current.as_ref().map(|p| p.read(cx).root().to_path_buf());
         let open: Vec<PathBuf> = self.projects.iter().map(|p| p.read(cx).root().to_path_buf()).collect();
         let recent = state::get(cx).recent.iter().map(|r| PathBuf::from(&r.path)).filter(|p| !open.contains(p) && p.is_dir()).collect::<Vec<_>>();
@@ -534,6 +637,7 @@ impl KuakyApp {
             Run::OpenFolder => self.pick_folder(window, cx),
             Run::Home => self.go_home(window, cx),
             Run::Settings => self.toggle_settings(window, cx),
+            Run::Welcome => self.show_welcome(window, cx),
             other => {
                 if let Some(p) = self.current().cloned() {
                     p.update(cx, |p, cx| p.run_palette(other, window, cx));
@@ -940,6 +1044,7 @@ impl Render for KuakyApp {
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.pick_folder(window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.toggle_settings(window, cx)))
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| this.toggle_palette(window, cx)))
+            .on_action(cx.listener(|this, _: &Welcome, window, cx| this.show_welcome(window, cx)))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             // Un clic en kuaky devuelve el teclado si lo tenía el lienzo o el navegador.
             .capture_any_mouse_down(|_, _, _| crate::webview::release_focus())
@@ -989,7 +1094,8 @@ impl Render for KuakyApp {
                         .child(div().id("palette-box").on_click(|_, _, cx| cx.stop_propagation()).child(view)),
                 )
             })
-            .when(settings.shown() || self.palette.is_some(), |d| {
+            .children(self.welcome.as_ref().map(|(w, _)| w.clone()))
+            .when(settings.shown() || self.palette.is_some() || self.welcome.is_some(), |d| {
                 crate::webview::cover();
                 d
             })

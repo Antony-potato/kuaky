@@ -305,7 +305,8 @@ impl HomeView {
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let subtitle = match (self.report.start, self.report.end) {
             (Some(s), Some(_)) => format!("{} – today", short_date(s)),
-            _ => "Reading local logs…".to_string(),
+            _ if self.events.is_none() => "Reading local logs…".to_string(),
+            _ => "Nothing here yet".to_string(),
         };
         let title = match self.agent {
             Some(a) => format!("Usage · {}", a.name()),
@@ -763,7 +764,12 @@ impl HomeView {
         )
     }
 
-    fn projects(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Carpetas de proyectos en las que ya trabajó algún agente, de la más reciente a la más vieja.
+    pub fn recent_projects(&self, cx: &App) -> Vec<PathBuf> {
+        self.recent_rows(cx).iter().map(|r| PathBuf::from(&*r.path)).collect()
+    }
+
+    fn recent_rows(&self, cx: &App) -> Vec<kuaky_usage::report::ProjectRow> {
         // Proyectos con actividad de agentes + carpetas abiertas en kuaky,
         // del más reciente al más antiguo.
         let mut rows: Vec<kuaky_usage::report::ProjectRow> = self
@@ -806,8 +812,12 @@ impl HomeView {
                 None => grouped.push(row),
             }
         }
-        let mut rows = grouped;
-        rows.sort_by_key(|r| std::cmp::Reverse(r.last_active));
+        grouped.sort_by_key(|r| std::cmp::Reverse(r.last_active));
+        grouped
+    }
+
+    fn projects(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut rows = self.recent_rows(cx);
         rows.truncate(8);
         let now = self.now;
         section(
@@ -880,7 +890,12 @@ impl Render for HomeView {
                     .gap_8()
                     .child(self.header(cx))
                     .when(loading, |d| d.child(placeholder("Reading your agent logs…")))
-                    .when(empty, |d| d.child(placeholder("No agent activity in this period.")))
+                    .when(empty, |d| {
+                        d.child(placeholder(match self.events.as_ref().is_some_and(|e| e.is_empty()) {
+                            true => "When your agents work, their usage shows up here.",
+                            false => "No agent activity in this period.",
+                        }))
+                    })
                     .when(!loading && !empty, |d| d.child(self.kpi_cards()))
                     .when(!loading, |d| d.child(self.live_row(wide, cx)))
                     .when(!loading && !empty, |d| {

@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 pub const FAST: Duration = Duration::from_millis(160);
 pub const NORMAL: Duration = Duration::from_millis(240);
 pub const SLOW: Duration = Duration::from_millis(320);
+/// El viaje entre dos pasos de la bienvenida: se ve una vez en la vida, tiene más aire.
+pub const VOYAGE: Duration = Duration::from_millis(760);
 /// Desfase entre filas de una lista.
 pub const STAGGER: Duration = Duration::from_millis(50);
 /// A partir de esta fila ya no se espera más: entran todas juntas.
@@ -46,6 +48,31 @@ fn leave() -> impl Fn(f32) -> f32 {
     cubic_bezier(0.4, 0.0, 1.0, 1.0)
 }
 
+/// Lo que cruza la pantalla: arranca y frena igual (in-out-quart).
+pub fn travel() -> impl Fn(f32) -> f32 {
+    cubic_bezier(0.76, 0.0, 0.24, 1.0)
+}
+
+/// Llega, se pasa apenas y vuelve. Solo para el pato: nada más rebota.
+pub fn overshoot(t: f32) -> f32 {
+    let u = t.clamp(0., 1.) - 1.;
+    1. + 2.1 * u * u * u + 1.1 * u * u
+}
+
+/// El tramo `from..to` de un avance 0..1, con la curva de entrada: así varias piezas
+/// comparten un solo reloj y entran encimadas.
+pub fn part(t: f32, from: f32, to: f32) -> f32 {
+    enter()(((t - from) / (to - from)).clamp(0., 1.))
+}
+
+/// Un valor que va hacia `target`. Si el destino cambia a medias, sigue desde donde iba.
+/// Igual que [`stage`], la primera vez adopta lo que haya.
+pub fn toward(id: impl Into<ElementId>, target: f32, wait: Duration, duration: Duration, ease: impl Fn(f32) -> f32 + 'static, window: &mut Window, cx: &mut App) -> f32 {
+    let policy = Transition::new(paced(duration)).delay(paced(wait)).ease(ease);
+    let now = transition_with_status(TransitionId::from(id.into()), target, policy, window, cx);
+    if matches!(now.status, MotionStatus::Running | MotionStatus::Delayed) { now.value } else { target }
+}
+
 /// Una sola vez, con la curva de entrada.
 pub fn once(duration: Duration) -> Animation {
     Animation::new(duration).with_easing(enter())
@@ -57,6 +84,15 @@ where
     E: IntoElement + Styled + 'static,
 {
     el.with_animation(id, once(duration), |el, t| el.opacity(t))
+}
+
+/// Un texto que cambia en su sitio: arranca tenue y no de cero, para que su lugar no quede
+/// vacío ni un cuadro.
+pub fn swap_in<E>(el: E, id: impl Into<ElementId>) -> AnimationElement<E>
+where
+    E: IntoElement + Styled + 'static,
+{
+    el.with_animation(id, once(FAST), |el, t| el.opacity(0.45 + 0.55 * t))
 }
 
 /// La fila `index` de una lista: pasa de tenue a su color normal después de
@@ -98,7 +134,7 @@ pub const AT_ONCE: Pace = Pace { open: Duration::ZERO, close: Duration::ZERO, dr
 
 /// `KUAKY_DEMO_SLOW=10`: todo lo que se abre y se cierra, diez veces más lento (para mirarlo
 /// cuadro a cuadro; solo en capturas de desarrollo).
-fn paced(d: Duration) -> Duration {
+pub fn paced(d: Duration) -> Duration {
     #[cfg(feature = "screenshot")]
     if let Some(slow) = std::env::var("KUAKY_DEMO_SLOW").ok().and_then(|v| v.parse::<u32>().ok()) {
         return d * slow;
@@ -584,7 +620,8 @@ pub fn shimmer(id: impl Into<ElementId>, text: String, base: Hsla, bright: Hsla)
     })
 }
 
-fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
+/// Color intermedio.
+pub fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
     let (a, b) = (gpui_kit::Rgba::from(a), gpui_kit::Rgba::from(b));
     gpui_kit::Rgba {
         r: a.r + (b.r - a.r) * t,
@@ -603,6 +640,16 @@ pub fn lerp(from: f64, to: f64, t: f32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_of_a_clock_wait_their_turn_and_land() {
+        assert_eq!(part(0.2, 0.3, 0.8), 0.);
+        assert!(part(0.5, 0.3, 0.8) > 0.5, "arranca rápido");
+        assert_eq!(part(0.9, 0.3, 0.8), 1.);
+        assert!(overshoot(0.).abs() < 1e-6 && (overshoot(1.) - 1.).abs() < 1e-6);
+        let top = (0..100).map(|i| overshoot(i as f32 / 100.)).fold(0., f32::max);
+        assert!((1.02..1.1).contains(&top), "se pasa apenas: {top}");
+    }
 
     #[test]
     fn enter_curve_starts_and_ends_in_place() {

@@ -67,6 +67,7 @@ pub enum Run {
     OpenFolder,
     Home,
     Settings,
+    Welcome,
 }
 
 #[derive(Clone)]

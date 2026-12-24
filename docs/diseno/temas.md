@@ -108,7 +108,7 @@ Salen de tu DESIGN.md (§6) y de la guía de movimiento de HyperFrames, ajustada
 | Curva de entrada | `cubic-bezier(0.16, 1, 0.3, 1)` (out-expo). Es la misma que `easing_enter` de GPUI Kit |
 | Curva de movimiento | `cubic-bezier(0.76, 0, 0.24, 1)` (in-out-quart) |
 | Curva de salida | `cubic-bezier(0.4, 0, 1, 1)` (`easing_exit` de GPUI Kit) |
-| Duraciones | micro 120-160 ms · normal 200-240 ms · lenta 320 ms. Las salidas son entre 33 y 45 % más cortas que las entradas |
+| Duraciones | micro 120-160 ms · normal 200-240 ms · lenta 320 ms · 760 ms solo en la bienvenida, que se ve una vez. Las salidas son entre 33 y 45 % más cortas que las entradas |
 | Abrir y cerrar | Cada cosa sale de donde vive y vuelve ahí ("Riel", §6). Lo que empuja usa la curva de entrada también al cerrar; lo que flota usa la de salida |
 | Teclado | ⌘K y ⌘P no se animan: se usan muchas veces al día y se escribe en cuanto abren |
 | Escalonado | 50 ms entre filas, máximo 8 filas |
@@ -167,6 +167,27 @@ Todo vive en [`motion.rs`](../../crates/kuaky/src/motion.rs): curva de entrada o
 - **Los lados están siempre en el mismo sitio del árbol**, encima del acomodo y con un hueco vacío debajo. Moverlos de padre les cambiaría el id y perderían el desplazamiento.
 - **El chat no se vuelve a acomodar en cada cuadro:** toma su ancho final de una vez y se pinta corrido hasta llegar (`motion::glide`).
 - **Para mirarlo cuadro a cuadro:** con `--features screenshot`, `KUAKY_DEMO_MOTION=bar,doc,close KUAKY_DEMO_SLOW=10 KUAKY_SCREENSHOT=<carpeta>`.
+
+### Cartel: la bienvenida
+
+Lo ve quien abre kuaky por primera vez (después, en Help › Welcome to kuaky o desde ⌘K). Tres pasos: con qué agente, en qué carpeta y el primer mensaje. Los bocetos están en [`onboarding.html`](onboarding.html); el dibujo y la cámara, en `poster.rs`; los pasos, en `welcome.rs`.
+
+Hay **una sola cámara** con una profundidad `z` de 0 a 2, un entero por paso. Al avanzar se mete en el pico hasta que su color llena la ventana y pasa a ser el fondo siguiente; el pico del paso que viene nace adentro. Volver recorre lo mismo al revés. Como todo el dibujo es función de `z`, se puede interrumpir en cualquier punto y sigue desde ahí.
+
+| Elemento | Papel | Empieza | Dura | Qué hace |
+|---|---|---|---|---|
+| Cámara | Protagonista | 0 ms | 760 ms (`VOYAGE`) | Entra en el pico o sale de él |
+| Raya roja | Apoyo | 0 ms | 760 ms | Es el botón. Va de un lugar al otro con la cámara, siempre en 4:1: no se estira |
+| Texto que se va | Apoyo | 0 ms | 130 ms | Se va todo junto |
+| Texto que llega | Apoyo | 430 ms | 560 ms | Título, bajada y filas, con pausas cada vez más cortas. Si la cámara vuelve a medio camino, espera en proporción |
+| Subrayado de la fila elegida | Apoyo | al elegir | 240 ms | Se desliza de una fila a otra |
+| Ojo | Detalle | al elegir | — | Mira la fila elegida o el puntero, y parpadea |
+
+- **Entrada (1150 ms):** entra la cabeza, el pico sale de atrás y se pasa un poco antes de quedarse (lo único que rebota, como en el pato), abre el ojo y la raya crece desde el tamaño de un cursor `_`.
+- **Salida (340 ms):** la raya vuelve a ser cursor en el primer 70 % y el cartel se desvanece parejo desde el 30 %. El proyecto ya está armado debajo.
+- **Las ideas del paso 3 se escriben solas** encima de la raya, 11 ms por letra. Se puede enviar sin esperar a que terminen.
+- **Colores:** son los de la marca y no los del tema, la misma excepción que tiene la mascota. En Sumi el pico del paso 2 es Pluma y en Papel es negro, para que el paso 3 quede en el tono contrario al del paso 1.
+- **Para mirarla:** `KUAKY_DEMO_WELCOME=1|2|3 KUAKY_DEMO_AGENTS=ready|out|none KUAKY_DEMO_MOTION=next,back`. También acepta teclas (`key-down`) y clics (`click-300:400`), y con `KUAKY_DEMO_WELCOME=real` arranca como la app instalada.
 
 ## Fuentes
 

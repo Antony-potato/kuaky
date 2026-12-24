@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="es" data-theme="sumi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Onboarding de kuaky: tres bocetos</title>
+<style>
+  :root {
+    --bg: #14120f; --surface: #1c1915; --hover: #25211c; --line: #342e27;
+    --text: #efe6d4; --muted: #a89d8a; --faint: #8a7f6d; --accent: #d1402a; --on-accent: #fffaf2;
+    --good: #8aa86a; --warn: #e3b23c; --lane: #5fa8a0; --beak: #d99a3c;
+    --display: "Hiragino Mincho ProN", "Shippori Mincho", "Yu Mincho", Georgia, serif;
+    --sans: Geist, -apple-system, "Segoe UI", sans-serif;
+    --mono: "Geist Mono", "SF Mono", Menlo, Consolas, monospace;
+    --enter: cubic-bezier(.16, 1, .3, 1); --move: cubic-bezier(.76, 0, .24, 1);
+  }
+  [data-theme="papel"] {
+    --bg: #f3ecdd; --surface: #ebe2cf; --hover: #e2d7c0; --line: #d3c6ab;
+    --text: #1b1915; --muted: #5e574b; --faint: #746a59; --accent: #c8371f; --on-accent: #fffaf2;
+    --good: #4c7a34; --warn: #8a5a12; --lane: #2f7f7a; --beak: #b7791f;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.55 var(--sans); }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+  :focus-visible { outline: 2px solid var(--warn); outline-offset: 3px; }
+  .en-claro { display: none; }
+  [data-theme="papel"] .en-claro { display: block; }
+  [data-theme="papel"] .en-oscuro { display: none; }
+
+  /* ── La página ── */
+  .pagina { max-width: 1240px; margin: 0 auto; padding: 40px 20px 96px; }
+  .marca svg { height: 40px; width: auto; }
+  .pagina h1 { font: 400 40px/1.2 var(--display); margin: 36px 0 10px; text-wrap: balance; }
+  .pagina p { margin: 0; max-width: 68ch; color: var(--muted); }
+  .mandos { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 12px 28px; padding: 14px 0; margin-top: 24px; background: var(--bg); border-bottom: 1px solid var(--line); }
+  .mando { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--muted); }
+  .opciones { display: inline-flex; padding: 2px; gap: 2px; border: 1px solid var(--line); border-radius: 8px; }
+  .opciones button { padding: 5px 12px; border-radius: 6px; font-size: 14px; color: var(--muted); }
+  .opciones button[aria-pressed="true"] { background: var(--hover); color: var(--text); }
+  .boceto { margin-top: 64px; }
+  .cabeza { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 16px; margin-bottom: 18px; }
+  .cabeza h2 { font: 400 30px/1.2 var(--display); margin: 0 0 4px; }
+  .marco { position: relative; width: 100%; aspect-ratio: 1360 / 850; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; }
+  .win { position: absolute; inset: 0 auto auto 0; width: 1360px; height: 850px; transform-origin: 0 0; background: var(--bg); color: var(--text); font-size: 15px; line-height: 1.5; overflow: hidden; }
+  .notas { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px 40px; margin-top: 18px; font-size: 15px; }
+  .notas b { display: block; font-weight: 600; color: var(--text); }
+
+  /* ── Piezas de la app que comparten los tres ── */
+  .barra { position: absolute; inset: 0 0 auto 0; height: 36px; display: flex; align-items: center; gap: 8px; padding: 0 16px 0 82px; font: 600 15px/1.5 var(--sans); z-index: 3; }
+  .barra i { width: 11px; height: 11px; border-radius: 50%; background: var(--accent); }
+  .barra .luces { position: absolute; left: 16px; display: flex; gap: 8px; }
+  .barra .luces i { width: 12px; height: 12px; background: currentColor; opacity: .22; }
+  .barra .saltar { margin-left: auto; font: 400 14px/1.5 var(--sans); opacity: .75; }
+  .barra .saltar:hover { opacity: 1; }
+  .fila { display: flex; align-items: center; gap: 14px; width: 100%; }
+  .fila .logo { width: 22px; height: 22px; flex: none; display: grid; place-items: center; }
+  .fila .logo img, .fila .logo svg { width: 100%; height: 100%; }
+  .estado { color: var(--muted); }
+  .estado.ready { color: var(--good); }
+  .estado.signin, .estado.waiting { color: var(--warn); }
+  .principal { background: var(--accent); color: var(--on-accent); font-weight: 600; border-radius: 6px; padding: 10px 18px; }
+
+  /* ── A · Línea ── */
+  .A h3 { position: absolute; left: 96px; top: 92px; margin: 0; font: 400 46px/1.15 var(--display); }
+  .A .sub { position: absolute; left: 96px; top: 156px; color: var(--muted); font-size: 17px; }
+  .A .via { position: absolute; top: 372px; height: 6px; }
+  .A .via.hecha { left: 96px; background: var(--lane); transition: width .5s var(--move); }
+  .A .via.falta { right: 0; background: repeating-linear-gradient(90deg, var(--line) 0 14px, transparent 14px 24px); left: 96px; }
+  .A .tronco { position: absolute; left: 90px; top: 330px; width: 6px; height: 90px; background: var(--faint); }
+  .A .parada { position: absolute; top: 361px; transition: left .5s var(--move), width .5s var(--move); }
+  .A .punto { width: 28px; height: 28px; border-radius: 50%; border: 5px solid var(--line); background: var(--bg); display: block; }
+  .A .hecho .punto { border-color: var(--lane); background: var(--lane); }
+  .A .actual .punto { border-color: var(--lane); }
+  .A .nombre { display: block; margin-top: 18px; font: 400 21px/1.3 var(--display); color: var(--faint); white-space: nowrap; }
+  .A .hecho .nombre { color: var(--text); }
+  .A .actual .nombre { font-size: 30px; color: var(--text); }
+  .A .resumen { color: var(--muted); font-size: 15px; margin-top: 4px; }
+  .A .pato { position: absolute; top: 236px; width: 192px; height: 152px; transition: left .5s var(--move); }
+  .A .pato svg { width: 192px; height: 152px; }
+  .A .cuerpo { margin-top: 14px; width: 560px; }
+  .A .lista .fila { padding: 9px 12px; margin-left: -12px; border-radius: 6px; width: calc(100% + 12px); }
+  .A .lista .fila:hover, .A .lista .fila.elegida { background: var(--surface); }
+  .A .lista .fila b { font-weight: 600; min-width: 116px; }
+  .A .lista .hacer { margin-left: auto; border: 1px solid var(--line); border-radius: 6px; padding: 3px 12px; font-size: 14px; }
+  .A .pie { display: flex; gap: 14px; align-items: center; margin-top: 18px; }
+  .A .segundo { color: var(--muted); }
+  .caja { border: 1px solid var(--line); background: var(--surface); border-radius: 10px; padding: 14px 16px; }
+
+  /* ── B · Cartel ── */
+  .B { transition: background .4s var(--move), color .4s var(--move); }
+  .B .forma { position: absolute; left: 0; top: 0; transform-origin: 0 0; transition: transform .6s var(--move), fill .4s; overflow: visible; }
+  .B[data-paso="1"] { background: var(--bg); color: var(--text); --cabeza: var(--text); --ojo: var(--bg); --pico: var(--beak); --suave: var(--muted); }
+  .B[data-paso="2"] { background: #d99a3c; color: #14120f; --cabeza: #14120f; --ojo: #d99a3c; --pico: #14120f; --suave: #3a2a0f; }
+  .B[data-paso="3"] { background: #efe8d8; color: #1b1915; --cabeza: #1b1915; --ojo: #efe8d8; --pico: #b7791f; --suave: #5e574b; }
+  [data-theme="papel"] .B[data-paso="3"] { background: #14120f; color: #efe6d4; --cabeza: #efe8d8; --ojo: #14120f; --suave: #a89d8a; }
+  .B .texto { position: absolute; left: 716px; top: 112px; width: 560px; }
+  .B[data-paso="3"] .texto { left: 96px; width: 1168px; top: 104px; }
+  .B h3 { font: 400 68px/1.08 var(--display); margin: 0 0 14px; text-wrap: balance; }
+  .B .texto > p { color: var(--suave); font-size: 18px; margin: 0 0 22px; }
+  .B .grande { display: flex; align-items: baseline; width: 100%; padding: 9px 0; font: 400 30px/1.25 var(--display); border-bottom: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
+  .B .grande small { margin-left: auto; font: 400 16px/1.2 var(--sans); color: var(--suave); }
+  .B .grande:not(.elegida) { opacity: .72; }
+  .B .grande:hover { opacity: 1; }
+  .B .raya { position: absolute; background: var(--accent); color: var(--on-accent); font: 600 22px/1.2 var(--sans); padding: 0 28px; display: flex; align-items: center; transition: left .6s var(--move), top .6s var(--move), width .6s var(--move), height .6s var(--move); }
+  .B[data-paso="1"] .raya, .B[data-paso="2"] .raya { left: 716px; top: 668px; width: 440px; height: 110px; }
+  .B[data-paso="3"] .raya { left: 96px; top: 610px; width: 640px; height: 160px; font-size: 34px; }
+  .B .escrito { position: absolute; left: 0; top: 424px; font: 400 54px/1.2 var(--display); white-space: nowrap; }
+
+  /* ── C · Terminal ── */
+  .C { font: 18px/1.6 var(--mono); }
+  .C .charla { position: absolute; left: 168px; right: 168px; bottom: 262px; }
+  .C .l { display: flex; gap: 18px; margin-top: 10px; }
+  .C .l > svg { flex: none; width: 14px; height: 22px; margin-top: 4px; }
+  .C .tuya { color: var(--muted); }
+  .C .tuya::before { content: ""; flex: none; width: 14px; height: 4px; margin-top: 21px; background: var(--accent); }
+  .C .vieja { color: var(--faint); }
+  .C .pregunta { font-size: 24px; line-height: 1.45; margin-top: 24px; }
+  .C .tabla { margin: 8px 0 0 32px; }
+  .C .tabla .fila { padding: 4px 10px; margin-left: -10px; border-radius: 4px; }
+  .C .tabla .fila.elegida { background: var(--hover); }
+  .C .tabla kbd { font: inherit; color: var(--faint); width: 14px; }
+  .C .tabla .n { min-width: 210px; }
+  .C .escribe { position: absolute; left: 168px; right: 168px; bottom: 104px; height: 92px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); display: flex; align-items: center; padding: 0 24px; gap: 4px; font-size: 22px; }
+  .C .cursor { width: 14px; height: 4px; background: var(--accent); align-self: center; margin-top: 20px; animation: late 1.1s steps(2, jump-none) infinite; }
+  @keyframes late { to { opacity: 0; } }
+  .C .enter { margin-left: auto; font: 14px var(--sans); color: var(--muted); }
+  .C .pato { position: absolute; right: 196px; bottom: 184px; width: 144px; height: 114px; }
+  .C .pato svg { width: 144px; height: 114px; }
+  .C .ayuda { position: absolute; left: 168px; bottom: 64px; font: 14px var(--sans); color: var(--faint); }
+
+  @media (max-width: 700px) { .pagina h1 { font-size: 30px; } .mandos { position: static; } }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="pagina">
+  <div class="marca"><span class="en-oscuro"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 908.542 224" role="img"><title>kuaky</title><path fill="#efe8d8" fill-rule="evenodd" d="M0 108A64 64 0 1 1 128 108A64 64 0 1 1 0 108ZM74 92A12 12 0 1 0 98 92A12 12 0 1 0 74 92Z"/><path fill="#d99a3c" fill-rule="evenodd" d="M152 62L188 98A14.142 14.142 0 0 1 188 118L152 154A14.142 14.142 0 0 1 132 134L158 108L132 82A14.142 14.142 0 0 1 152 62Z"/><path fill="#d1402a" fill-rule="evenodd" d="M0 196H112V224H0Z"/><path fill="#efe8d8" fill-rule="evenodd" d="M240.142 0H268.142V172H240.142ZM330.142 48L280.142 98A14.142 14.142 0 0 0 280.142 118L330.142 168A14.142 14.142 0 0 0 350.142 148L310.142 108L350.142 68A14.142 14.142 0 0 0 330.142 48ZM374.342 44H402.342V116A28 28 0 0 0 458.342 116V44H486.342V116A56 56 0 0 1 374.342 116ZM638.342 44V172H610.342V160.915A64 64 0 1 1 610.342 55.085V44ZM538.342 108A36 36 0 1 0 610.342 108A36 36 0 1 0 538.342 108ZM664.342 0H692.342V172H664.342ZM754.342 48L704.342 98A14.142 14.142 0 0 0 704.342 118L754.342 168A14.142 14.142 0 0 0 774.342 148L734.342 108L774.342 68A14.142 14.142 0 0 0 754.342 48ZM796.542 44H824.542V116A28 28 0 0 0 880.542 116V44H908.542V168A56 56 0 0 1 852.542 224H808.542V196H852.542A28 28 0 0 0 880.542 168V164.4A56 56 0 0 1 796.542 116Z"/></svg></span><span class="en-claro"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 908.542 224" role="img"><title>kuaky</title><path fill="#1b1915" fill-rule="evenodd" d="M0 108A64 64 0 1 1 128 108A64 64 0 1 1 0 108ZM74 92A12 12 0 1 0 98 92A12 12 0 1 0 74 92Z"/><path fill="#b7791f" fill-rule="evenodd" d="M152 62L188 98A14.142 14.142 0 0 1 188 118L152 154A14.142 14.142 0 0 1 132 134L158 108L132 82A14.142 14.142 0 0 1 152 62Z"/><path fill="#c8371f" fill-rule="evenodd" d="M0 196H112V224H0Z"/><path fill="#1b1915" fill-rule="evenodd" d="M240.142 0H268.142V172H240.142ZM330.142 48L280.142 98A14.142 14.142 0 0 0 280.142 118L330.142 168A14.142 14.142 0 0 0 350.142 148L310.142 108L350.142 68A14.142 14.142 0 0 0 330.142 48ZM374.342 44H402.342V116A28 28 0 0 0 458.342 116V44H486.342V116A56 56 0 0 1 374.342 116ZM638.342 44V172H610.342V160.915A64 64 0 1 1 610.342 55.085V44ZM538.342 108A36 36 0 1 0 610.342 108A36 36 0 1 0 538.342 108ZM664.342 0H692.342V172H664.342ZM754.342 48L704.342 98A14.142 14.142 0 0 0 704.342 118L754.342 168A14.142 14.142 0 0 0 774.342 148L734.342 108L774.342 68A14.142 14.142 0 0 0 754.342 48ZM796.542 44H824.542V116A28 28 0 0 0 880.542 116V44H908.542V168A56 56 0 0 1 852.542 224H808.542V196H852.542A28 28 0 0 0 880.542 168V164.4A56 56 0 0 1 796.542 116Z"/></svg></span></div>
+  <h1>Tres formas de recibir a alguien nuevo</h1>
+  <p>Los tres hacen lo mismo: elegir un agente, abrir una carpeta y mandar el primer mensaje. Dales clic, funcionan. Los textos de la app van en inglés, como el resto de kuaky.</p>
+
+  <div class="mandos">
+    <div class="mando">Tema <span class="opciones" data-mando="tema"><button data-v="sumi">Sumi</button><button data-v="papel">Papel</button></span></div>
+    <div class="mando">Computadora <span class="opciones" data-mando="pc"><button data-v="con">Con agentes</button><button data-v="sin">Sin agentes</button></span></div>
+  </div>
+
+  <section class="boceto">
+    <div class="cabeza"><div><h2>Línea</h2><p>Los pasos son paradas de tu mapa y el pato camina sobre la vía.</p></div><div class="mando">Paso <span class="opciones" data-mando="A"><button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button></span></div></div>
+    <div class="marco"><div class="win A" id="A"></div></div>
+    <div class="notas">
+      <p><b>A favor</b>Enseña el mapa sin explicarlo: esta línea se queda como la primera de tu proyecto. Siempre ves lo hecho y lo que falta.</p>
+      <p><b>En contra</b>Es la más ancha. En la ventana mínima (960 px) las paradas quedan justas.</p>
+      <p><b>Trabajo</b>Medio. El mapa y el pato ya existen en la app.</p>
+    </div>
+  </section>
+
+  <section class="boceto">
+    <div class="cabeza"><div><h2>Cartel</h2><p>El logo en grande: el ojo busca agentes, el pico señala la carpeta y la raya roja es siempre el botón.</p></div><div class="mando">Paso <span class="opciones" data-mando="B"><button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button></span></div></div>
+    <div class="marco"><div class="win B" id="B" data-paso="1"></div></div>
+    <div class="notas">
+      <p><b>A favor</b>Es la que más se recuerda, y la que mejor se vería en el README. Una sola decisión a la vez.</p>
+      <p><b>En contra</b>No se parece al resto de la app, que es tranquila. El cambio de color en cada paso puede cansar.</p>
+      <p><b>Trabajo</b>Medio. Son formas simples, pero hay que cuidar cada tamaño de ventana.</p>
+    </div>
+  </section>
+
+  <section class="boceto">
+    <div class="cabeza"><div><h2>Terminal</h2><p>kuaky pregunta y tú contestas. Se puede hacer todo con el teclado.</p></div><div class="mando">Paso <span class="opciones" data-mando="C"><button data-v="1">1</button><button data-v="2">2</button><button data-v="3">3</button></span></div></div>
+    <div class="marco"><div class="win C" id="C"></div></div>
+    <div class="notas">
+      <p><b>A favor</b>La más rápida para quien vive en la terminal. La caja de abajo se convierte en tu primer chat.</p>
+      <p><b>En contra</b>Hay que leer más, y puede parecer que kuaky es otra terminal.</p>
+      <p><b>Trabajo</b>El menor. Casi todo es texto y la caja del chat.</p>
+    </div>
+  </section>
+</div>
+
+<script>
+const PATO = {"de-pie": {"oscuro": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 38\" role=\"img\" shape-rendering=\"crispEdges\"><title>El pato de kuaky de pie</title><path fill=\"#342e27\" d=\"\"/><path fill=\"#d99a3c\" d=\"M14 25h2v9h-2zM14 33h4v1h-4zM20 25h2v9h-2zM20 33h4v1h-4z\"/><path fill=\"#efe8d8\" d=\"M8 15h4v5h-4zM10 18h17v7h-17zM11 17h15v9h-15z\"/><path fill=\"#d2c7b0\" d=\"M13 26h11v1h-11z\"/><path fill=\"#efe8d8\" d=\"M18 7h9v11h-9zM19 6h7v1h-7z\"/><path fill=\"#d1402a\" d=\"M18 16h9v2h-9zM16 17h2v4h-2z\"/><path fill=\"#14130f\" d=\"M23 9h2v2h-2z\"/><path fill=\"#d99a3c\" d=\"M27 11h4v2h-4z\"/><path fill=\"#d2c7b0\" d=\"M13 19h8v4h-8z\"/></svg>", "claro": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 38\" role=\"img\" shape-rendering=\"crispEdges\"><title>El pato de kuaky de pie</title><path fill=\"#5e574b\" d=\"M7.6 14.6h4.8v5.8h-4.8z\"/><path fill=\"#5e574b\" d=\"M9.6 17.6h17.8v7.8h-17.8z\"/><path fill=\"#5e574b\" d=\"M10.6 16.6h15.8v9.8h-15.8z\"/><path fill=\"#5e574b\" d=\"M17.6 6.6h9.8v11.8h-9.8z\"/><path fill=\"#5e574b\" d=\"M18.6 5.6h7.8v1.8h-7.8z\"/><path fill=\"#d3c6ab\" d=\"\"/><path fill=\"#d99a3c\" d=\"M14 25h2v9h-2zM14 33h4v1h-4zM20 25h2v9h-2zM20 33h4v1h-4z\"/><path fill=\"#efe8d8\" d=\"M8 15h4v5h-4zM10 18h17v7h-17zM11 17h15v9h-15z\"/><path fill=\"#d2c7b0\" d=\"M13 26h11v1h-11z\"/><path fill=\"#efe8d8\" d=\"M18 7h9v11h-9zM19 6h7v1h-7z\"/><path fill=\"#c8371f\" d=\"M18 16h9v2h-9zM16 17h2v4h-2z\"/><path fill=\"#14130f\" d=\"M23 9h2v2h-2z\"/><path fill=\"#d99a3c\" d=\"M27 11h4v2h-4z\"/><path fill=\"#d2c7b0\" d=\"M13 19h8v4h-8z\"/></svg>"}, "corre": {"oscuro": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 38\" role=\"img\" shape-rendering=\"crispEdges\"><title>El pato de kuaky corre un comando</title><path fill=\"#342e27\" d=\"M36 36h3v1h-3zM24 36h3v1h-3zM12 36h3v1h-3z\"/><path fill=\"#d99a3c\" d=\"M17 25h2v9h-2zM17 33h4v1h-4zM23 25h2v9h-2zM23 33h4v1h-4z\"/><path fill=\"#efe8d8\" d=\"M11 15h4v5h-4zM13 18h17v7h-17zM14 17h15v9h-15z\"/><path fill=\"#d2c7b0\" d=\"M16 26h11v1h-11z\"/><path fill=\"#efe8d8\" d=\"M21 7h9v11h-9zM22 6h7v1h-7z\"/><path fill=\"#d1402a\" d=\"M21 16h9v2h-9zM19 17h2v4h-2z\"/><path fill=\"#14130f\" d=\"M26 9h2v2h-2z\"/><path fill=\"#d99a3c\" d=\"M30 11h4v2h-4z\"/><path fill=\"#d2c7b0\" d=\"M16 19h8v4h-8z\"/><path fill=\"#6b6253\" d=\"M35 6h12v9h-12z\"/><path fill=\"#14130f\" d=\"M36 7h10v7h-10z\"/><path fill=\"#8fae6b\" d=\"M37 9h1v1h-1zM38 10h1v1h-1zM37 11h1v1h-1z\"/><path fill=\"#efe8d8\" d=\"M40 11h3v1h-3z\"/></svg>", "claro": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 38\" role=\"img\" shape-rendering=\"crispEdges\"><title>El pato de kuaky corre un comando</title><path fill=\"#5e574b\" d=\"M10.6 14.6h4.8v5.8h-4.8z\"/><path fill=\"#5e574b\" d=\"M12.6 17.6h17.8v7.8h-17.8z\"/><path fill=\"#5e574b\" d=\"M13.6 16.6h15.8v9.8h-15.8z\"/><path fill=\"#5e574b\" d=\"M20.6 6.6h9.8v11.8h-9.8z\"/><path fill=\"#5e574b\" d=\"M21.6 5.6h7.8v1.8h-7.8z\"/><path fill=\"#5e574b\" d=\"M39.6 10.6h3.8v1.8h-3.8z\"/><path fill=\"#d3c6ab\" d=\"M36 36h3v1h-3zM24 36h3v1h-3zM12 36h3v1h-3z\"/><path fill=\"#d99a3c\" d=\"M17 25h2v9h-2zM17 33h4v1h-4zM23 25h2v9h-2zM23 33h4v1h-4z\"/><path fill=\"#efe8d8\" d=\"M11 15h4v5h-4zM13 18h17v7h-17zM14 17h15v9h-15z\"/><path fill=\"#d2c7b0\" d=\"M16 26h11v1h-11z\"/><path fill=\"#efe8d8\" d=\"M21 7h9v11h-9zM22 6h7v1h-7z\"/><path fill=\"#c8371f\" d=\"M21 16h9v2h-9zM19 17h2v4h-2z\"/><path fill=\"#14130f\" d=\"M26 9h2v2h-2z\"/><path fill=\"#d99a3c\" d=\"M30 11h4v2h-4z\"/><path fill=\"#d2c7b0\" d=\"M16 19h8v4h-8z\"/><path fill=\"#958b79\" d=\"M35 6h12v9h-12z\"/><path fill=\"#14130f\" d=\"M36 7h10v7h-10z\"/><path fill=\"#8fae6b\" d=\"M37 9h1v1h-1zM38 10h1v1h-1zM37 11h1v1h-1z\"/><path fill=\"#efe8d8\" d=\"M40 11h3v1h-3z\"/></svg>"}, "te-necesita": {"oscuro": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 38\" role=\"img\" shape-rendering=\"crispEdges\"><title>El pato de kuaky te necesita</title><path fill=\"#342e27\" d=\"\"/><path fill=\"#d99a3c\" d=\"M14 25h2v9h-2zM14 33h4v1h-4zM20 25h2v9h-2zM20 33h4v1h-4z\"/><path fill=\"#efe8d8\" d=\"M8 15h4v5h-4zM10 18h17v7h-17zM11 17h15v9h-15z\"/><path fill=\"#d2c7b0\" d=\"M13 26h11v1h-11z\"/><path fill=\"#efe8d8\" d=\"M18 7h9v11h-9zM19 6h7v1h-7z\"/><path fill=\"#d1402a\" d=\"M18 16h9v2h-9zM16 17h2v4h-2z\"/><path fill=\"#14130f\" d=\"M23 9h2v2h-2z\"/><path fill=\"#d99a3c\" d=\"M27 11h4v2h-4zM27 14h3v1h-3z\"/><path fill=\"#d2c7b0\" d=\"M13 19h8v4h-8z\"/><path fill=\"#d99a3c\" d=\"M36 5h8v11h-8zM37 16h2v2h-2z\"/><path fill=\"#14130f\" d=\"M39 7h2v5h-2zM39 13h2v1h-2z\"/></svg>", "claro": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 38\" role=\"img\" shape-rendering=\"crispEdges\"><title>El pato de kuaky te necesita</title><path fill=\"#5e574b\" d=\"M7.6 14.6h4.8v5.8h-4.8z\"/><path fill=\"#5e574b\" d=\"M9.6 17.6h17.8v7.8h-17.8z\"/><path fill=\"#5e574b\" d=\"M10.6 16.6h15.8v9.8h-15.8z\"/><path fill=\"#5e574b\" d=\"M17.6 6.6h9.8v11.8h-9.8z\"/><path fill=\"#5e574b\" d=\"M18.6 5.6h7.8v1.8h-7.8z\"/><path fill=\"#d3c6ab\" d=\"\"/><path fill=\"#d99a3c\" d=\"M14 25h2v9h-2zM14 33h4v1h-4zM20 25h2v9h-2zM20 33h4v1h-4z\"/><path fill=\"#efe8d8\" d=\"M8 15h4v5h-4zM10 18h17v7h-17zM11 17h15v9h-15z\"/><path fill=\"#d2c7b0\" d=\"M13 26h11v1h-11z\"/><path fill=\"#efe8d8\" d=\"M18 7h9v11h-9zM19 6h7v1h-7z\"/><path fill=\"#c8371f\" d=\"M18 16h9v2h-9zM16 17h2v4h-2z\"/><path fill=\"#14130f\" d=\"M23 9h2v2h-2z\"/><path fill=\"#d99a3c\" d=\"M27 11h4v2h-4zM27 14h3v1h-3z\"/><path fill=\"#d2c7b0\" d=\"M13 19h8v4h-8z\"/><path fill=\"#d99a3c\" d=\"M36 5h8v11h-8zM37 16h2v2h-2z\"/><path fill=\"#14130f\" d=\"M39 7h2v5h-2zM39 13h2v1h-2z\"/></svg>"}, "escribe": {"oscuro": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 38\" role=\"img\" shape-rendering=\"crispEdges\"><title>El pato de kuaky escribe</title><path fill=\"#342e27\" d=\"\"/><path fill=\"#d99a3c\" d=\"M14 25h2v9h-2zM14 33h4v1h-4zM20 25h2v9h-2zM20 33h4v1h-4z\"/><path fill=\"#efe8d8\" d=\"M8 15h4v5h-4zM10 18h17v7h-17zM11 17h15v9h-15z\"/><path fill=\"#d2c7b0\" d=\"M13 26h11v1h-11z\"/><path fill=\"#efe8d8\" d=\"M18 7h9v11h-9zM19 6h7v1h-7z\"/><path fill=\"#d1402a\" d=\"M18 16h9v2h-9zM16 17h2v4h-2z\"/><path fill=\"#14130f\" d=\"M23 10h2v2h-2z\"/><path fill=\"#d99a3c\" d=\"M27 12h4v2h-4z\"/><path fill=\"#d2c7b0\" d=\"M13 20h8v4h-8z\"/><path fill=\"#6b6253\" d=\"M32 32h13v2h-13zM34 22h11v10h-11z\"/><path fill=\"#14130f\" d=\"M35 23h9v8h-9z\"/><path fill=\"#efe8d8\" d=\"M36 24h6v1h-6z\"/><path fill=\"#8fae6b\" d=\"M36 26h4v1h-4z\"/><path fill=\"#efe8d8\" d=\"M36 28h6v1h-6z\"/></svg>", "claro": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 38\" role=\"img\" shape-rendering=\"crispEdges\"><title>El pato de kuaky escribe</title><path fill=\"#5e574b\" d=\"M7.6 14.6h4.8v5.8h-4.8z\"/><path fill=\"#5e574b\" d=\"M9.6 17.6h17.8v7.8h-17.8z\"/><path fill=\"#5e574b\" d=\"M10.6 16.6h15.8v9.8h-15.8z\"/><path fill=\"#5e574b\" d=\"M17.6 6.6h9.8v11.8h-9.8z\"/><path fill=\"#5e574b\" d=\"M18.6 5.6h7.8v1.8h-7.8z\"/><path fill=\"#5e574b\" d=\"M35.6 23.6h6.8v1.8h-6.8z\"/><path fill=\"#5e574b\" d=\"M35.6 27.6h6.8v1.8h-6.8z\"/><path fill=\"#d3c6ab\" d=\"\"/><path fill=\"#d99a3c\" d=\"M14 25h2v9h-2zM14 33h4v1h-4zM20 25h2v9h-2zM20 33h4v1h-4z\"/><path fill=\"#efe8d8\" d=\"M8 15h4v5h-4zM10 18h17v7h-17zM11 17h15v9h-15z\"/><path fill=\"#d2c7b0\" d=\"M13 26h11v1h-11z\"/><path fill=\"#efe8d8\" d=\"M18 7h9v11h-9zM19 6h7v1h-7z\"/><path fill=\"#c8371f\" d=\"M18 16h9v2h-9zM16 17h2v4h-2z\"/><path fill=\"#14130f\" d=\"M23 10h2v2h-2z\"/><path fill=\"#d99a3c\" d=\"M27 12h4v2h-4z\"/><path fill=\"#d2c7b0\" d=\"M13 20h8v4h-8z\"/><path fill=\"#958b79\" d=\"M32 32h13v2h-13zM34 22h11v10h-11z\"/><path fill=\"#14130f\" d=\"M35 23h9v8h-9z\"/><path fill=\"#efe8d8\" d=\"M36 24h6v1h-6z\"/><path fill=\"#8fae6b\" d=\"M36 26h4v1h-4z\"/><path fill=\"#efe8d8\" d=\"M36 28h6v1h-6z\"/></svg>"}, "lee": {"oscuro": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 38\" role=\"img\" shape-rendering=\"crispEdges\"><title>El pato de kuaky lee</title><path fill=\"#342e27\" d=\"\"/><path fill=\"#d99a3c\" d=\"M14 25h2v9h-2zM14 33h4v1h-4zM20 25h2v9h-2zM20 33h4v1h-4z\"/><path fill=\"#efe8d8\" d=\"M8 15h4v5h-4zM10 18h17v7h-17zM11 17h15v9h-15z\"/><path fill=\"#d2c7b0\" d=\"M13 26h11v1h-11z\"/><path fill=\"#efe8d8\" d=\"M18 7h9v11h-9zM19 6h7v1h-7z\"/><path fill=\"#d1402a\" d=\"M18 16h9v2h-9zM16 17h2v4h-2z\"/><path fill=\"#14130f\" d=\"M23 10h2v2h-2z\"/><path fill=\"#d99a3c\" d=\"M27 12h4v2h-4z\"/><path fill=\"#d2c7b0\" d=\"M13 19h8v4h-8z\"/><path fill=\"#efe8d8\" d=\"M33 20h12v14h-12z\"/><path fill=\"#d2c7b0\" d=\"M35 22h8v1h-8zM35 24h5v1h-5z\"/><path fill=\"#d1402a\" d=\"M35 26h8v1h-8z\"/><path fill=\"#d2c7b0\" d=\"M35 28h5v1h-5zM35 30h8v1h-8z\"/></svg>", "claro": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 38\" role=\"img\" shape-rendering=\"crispEdges\"><title>El pato de kuaky lee</title><path fill=\"#5e574b\" d=\"M7.6 14.6h4.8v5.8h-4.8z\"/><path fill=\"#5e574b\" d=\"M9.6 17.6h17.8v7.8h-17.8z\"/><path fill=\"#5e574b\" d=\"M10.6 16.6h15.8v9.8h-15.8z\"/><path fill=\"#5e574b\" d=\"M17.6 6.6h9.8v11.8h-9.8z\"/><path fill=\"#5e574b\" d=\"M18.6 5.6h7.8v1.8h-7.8z\"/><path fill=\"#5e574b\" d=\"M32.6 19.6h12.8v14.8h-12.8z\"/><path fill=\"#d3c6ab\" d=\"\"/><path fill=\"#d99a3c\" d=\"M14 25h2v9h-2zM14 33h4v1h-4zM20 25h2v9h-2zM20 33h4v1h-4z\"/><path fill=\"#efe8d8\" d=\"M8 15h4v5h-4zM10 18h17v7h-17zM11 17h15v9h-15z\"/><path fill=\"#d2c7b0\" d=\"M13 26h11v1h-11z\"/><path fill=\"#efe8d8\" d=\"M18 7h9v11h-9zM19 6h7v1h-7z\"/><path fill=\"#c8371f\" d=\"M18 16h9v2h-9zM16 17h2v4h-2z\"/><path fill=\"#14130f\" d=\"M23 10h2v2h-2z\"/><path fill=\"#d99a3c\" d=\"M27 12h4v2h-4z\"/><path fill=\"#d2c7b0\" d=\"M13 19h8v4h-8z\"/><path fill=\"#efe8d8\" d=\"M33 20h12v14h-12z\"/><path fill=\"#d2c7b0\" d=\"M35 22h8v1h-8zM35 24h5v1h-5z\"/><path fill=\"#c8371f\" d=\"M35 26h8v1h-8z\"/><path fill=\"#d2c7b0\" d=\"M35 28h5v1h-5zM35 30h8v1h-8z\"/></svg>"}};
+const LOGO = {"claude": "<img alt=\"\" src=\"data:image/svg+xml;base64,PHN2ZyBoZWlnaHQ9IjFlbSIgc3R5bGU9ImZsZXg6bm9uZTtsaW5lLWhlaWdodDoxIiB2aWV3Qm94PSIwIDAgMjQgMjQiIHdpZHRoPSIxZW0iIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PHRpdGxlPkNsYXVkZSBDb2RlPC90aXRsZT48cGF0aCBjbGlwLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik0yMC45OTggMTAuOTQ5SDI0djMuMTAyaC0zdjMuMDI4aC0xLjQ4N1YyMEgxOHYtMi45MjFoLTEuNDg3VjIwSDE1di0yLjkyMUg5VjIwSDcuNDg4di0yLjkyMUg2VjIwSDQuNDg3di0yLjkyMUgzVjE0LjA1SDBWMTAuOTVoM1Y1aDE3Ljk5OHY1Ljk0OXpNNiAxMC45NDloMS40ODhWOC4xMDJINnYyLjg0N3ptMTAuNTEgMEgxOFY4LjEwMmgtMS40OXYyLjg0N3oiIGZpbGw9IiNEOTc3NTciIGZpbGwtcnVsZT0iZXZlbm9kZCI+PC9wYXRoPjwvc3ZnPg==\">", "codex": "<img alt=\"\" src=\"data:image/svg+xml;base64,PHN2ZyBoZWlnaHQ9IjFlbSIgc3R5bGU9ImZsZXg6bm9uZTtsaW5lLWhlaWdodDoxIiB2aWV3Qm94PSIwIDAgMjQgMjQiIHdpZHRoPSIxZW0iIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PHRpdGxlPkNvZGV4PC90aXRsZT48cGF0aCBkPSJNMTkuNTAzIDBINC40OTZBNC40OTYgNC40OTYgMCAwMDAgNC40OTZ2MTUuMDA3QTQuNDk2IDQuNDk2IDAgMDA0LjQ5NiAyNGgxNS4wMDdBNC40OTYgNC40OTYgMCAwMDI0IDE5LjUwM1Y0LjQ5NkE0LjQ5NiA0LjQ5NiAwIDAwMTkuNTAzIDB6IiBmaWxsPSIjZmZmIj48L3BhdGg+PHBhdGggZD0iTTkuMDY0IDMuMzQ0YTQuNTc4IDQuNTc4IDAgMDEyLjI4NS0uMzEyYzEgLjExNSAxLjg5MS41NCAyLjY3MyAxLjI3NS4wMS4wMS4wMjQuMDE3LjAzNy4wMjFhLjA5LjA5IDAgMDAuMDQzIDAgNC41NSA0LjU1IDAgMDEzLjA0Ni4yNzVsLjA0Ny4wMjIuMTE2LjA1N2E0LjU4MSA0LjU4MSAwIDAxMi4xODggMi4zOTljLjIwOS41MS4zMTMgMS4wNDEuMzE1IDEuNTk1YTQuMjQgNC4yNCAwIDAxLS4xMzQgMS4yMjMuMTIzLjEyMyAwIDAwLjAzLjExNWMuNTk0LjYwNy45ODggMS4zMyAxLjE4MyAyLjE3LjI4OSAxLjQyNS0uMDA3IDIuNzEtLjg4NyAzLjg1NGwtLjEzNi4xNjZhNC41NDggNC41NDggMCAwMS0yLjIwMSAxLjM4OC4xMjMuMTIzIDAgMDAtLjA4MS4wNzZjLS4xOTEuNTUxLS4zODMgMS4wMjMtLjc0IDEuNDk0LS45IDEuMTg3LTIuMjIyIDEuODQ2LTMuNzExIDEuODM4LTEuMTg3LS4wMDYtMi4yMzktLjQ0LTMuMTU3LTEuMzAyYS4xMDcuMTA3IDAgMDAtLjEwNS0uMDI0Yy0uMzg4LjEyNS0uNzguMTQzLTEuMjA0LjEzOGE0LjQ0MSA0LjQ0MSAwIDAxLTEuOTQ1LS40NjYgNC41NDQgNC41NDQgMCAwMS0xLjYxLTEuMzM1Yy0uMTUyLS4yMDItLjMwMy0uMzkyLS40MTQtLjYxN2E1LjgxIDUuODEgMCAwMS0uMzctLjk2MSA0LjU4MiA0LjU4MiAwIDAxLS4wMTQtMi4yOTguMTI0LjEyNCAwIDAwLjAwNi0uMDU2LjA4NS4wODUgMCAwMC0uMDI3LS4wNDggNC40NjcgNC40NjcgMCAwMS0xLjAzNC0xLjY1MSAzLjg5NiAzLjg5NiAwIDAxLS4yNTEtMS4xOTIgNS4xODkgNS4xODkgMCAwMS4xNDEtMS42Yy4zMzctMS4xMTIuOTgyLTEuOTg1IDEuOTMzLTIuNjE4LjIxMi0uMTQxLjQxMy0uMjUxLjYwMS0uMzMuMjE1LS4wODkuNDMtLjE2NC42NDYtLjIyN2EuMDk4LjA5OCAwIDAwLjA2NS0uMDY2IDQuNTEgNC41MSAwIDAxLjgyOS0xLjYxNSA0LjUzNSA0LjUzNSAwIDAxMS44MzctMS4zODh6bTMuNDgyIDEwLjU2NWEuNjM3LjYzNyAwIDAwMCAxLjI3MmgzLjYzNmEuNjM3LjYzNyAwIDEwMC0xLjI3MmgtMy42MzZ6TTguNDYyIDkuMjNhLjYzNy42MzcgMCAwMC0xLjEwNi42MzFsMS4yNzIgMi4yMjQtMS4yNjYgMi4xMzZhLjYzNi42MzYgMCAxMDEuMDk1LjY0OWwxLjQ1NC0yLjQ1NWEuNjM2LjYzNiAwIDAwLjAwNS0uNjRMOC40NjIgOS4yM3oiIGZpbGw9InVybCgjbG9iZS1pY29ucy1jb2RleC1fUl8wXykiPjwvcGF0aD48ZGVmcz48bGluZWFyR3JhZGllbnQgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiIGlkPSJsb2JlLWljb25zLWNvZGV4LV9SXzBfIiB4MT0iMTIiIHgyPSIxMiIgeTE9IjMiIHkyPSIyMSI+PHN0b3Agc3RvcC1jb2xvcj0iI0IxQTdGRiI+PC9zdG9wPjxzdG9wIG9mZnNldD0iLjUiIHN0b3AtY29sb3I9IiM3QTlERkYiPjwvc3RvcD48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMzOTQxRkYiPjwvc3RvcD48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48L3N2Zz4=\">", "gemini": "<img alt=\"\" src=\"data:image/svg+xml;base64,PHN2ZyBoZWlnaHQ9IjFlbSIgc3R5bGU9ImZsZXg6bm9uZTtsaW5lLWhlaWdodDoxIiB2aWV3Qm94PSIwIDAgMjQgMjQiIHdpZHRoPSIxZW0iIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PHRpdGxlPkdlbWluaSBDTEk8L3RpdGxlPjxwYXRoIGQ9Ik0wIDQuMzkxQTQuMzkxIDQuMzkxIDAgMDE0LjM5MSAwaDE1LjIxN0E0LjM5MSA0LjM5MSAwIDAxMjQgNC4zOTF2MTUuMjE3QTQuMzkxIDQuMzkxIDAgMDExOS42MDggMjRINC4zOTFBNC4zOTEgNC4zOTEgMCAwMTAgMTkuNjA4VjQuMzkxeiIgZmlsbD0idXJsKCNsb2JlLWljb25zLWdlbWluaS1jbGktX1JfMF8pIj48L3BhdGg+PHBhdGggY2xpcC1ydWxlPSJldmVub2RkIiBkPSJNMTkuNzQgMS40NDRhMi44MTYgMi44MTYgMCAwMTIuODE2IDIuODE2djE1LjQ4YTIuODE2IDIuODE2IDAgMDEtMi44MTYgMi44MTZINC4yNmEyLjgxNiAyLjgxNiAwIDAxLTIuODE2LTIuODE2VjQuMjZBMi44MTYgMi44MTYgMCAwMTQuMjYgMS40NDRoMTUuNDh6TTcuMjM2IDguNTY0bDcuNzUyIDMuNzI4LTcuNzUyIDMuNzI3djIuODAybDkuNTU3LTQuNTk2di0zLjg2Nkw3LjIzNiA1Ljc2M3YyLjgwMXoiIGZpbGw9IiMxRTFFMkUiIGZpbGwtcnVsZT0iZXZlbm9kZCI+PC9wYXRoPjxkZWZzPjxsaW5lYXJHcmFkaWVudCBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaWQ9ImxvYmUtaWNvbnMtZ2VtaW5pLWNsaS1fUl8wXyIgeDE9IjI0IiB4Mj0iMCIgeTE9IjYuNTg3IiB5Mj0iMTYuNDk0Ij48c3RvcCBzdG9wLWNvbG9yPSIjRUU0RDVEIj48L3N0b3A+PHN0b3Agb2Zmc2V0PSIuMzI4IiBzdG9wLWNvbG9yPSIjQjM4MUREIj48L3N0b3A+PHN0b3Agb2Zmc2V0PSIuNDc2IiBzdG9wLWNvbG9yPSIjMjA3Q0ZFIj48L3N0b3A+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PC9zdmc+\">", "antigravity": "<img alt=\"\" src=\"data:image/svg+xml;base64,PHN2ZyBoZWlnaHQ9IjFlbSIgc3R5bGU9ImZsZXg6bm9uZTtsaW5lLWhlaWdodDoxIiB2aWV3Qm94PSIwIDAgMjQgMjQiIHdpZHRoPSIxZW0iIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PHRpdGxlPkFudGlncmF2aXR5PC90aXRsZT48bWFzayBoZWlnaHQ9IjIzIiBpZD0ibG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0wLV9SXzBfIiBtYXNrVW5pdHM9InVzZXJTcGFjZU9uVXNlIiB3aWR0aD0iMjQiIHg9IjAiIHk9IjEiPjxwYXRoIGQ9Ik0yMS43NTEgMjIuNjA3YzEuMzQgMS4wMDUgMy4zNS4zMzUgMS41MDgtMS41MDhDMTcuNzMgMTUuNzQgMTguOTA0IDEgMTIuMDM3IDEgNS4xNyAxIDYuMzQyIDE1Ljc0LjgxNSAyMS4xYy0yLjAxIDIuMDA5LjE2NyAyLjUxMSAxLjUwNyAxLjUwNiA1LjE5Mi0zLjUxNyA0Ljg1Ny05LjcxNCA5LjcxNS05LjcxNCA0Ljg1NyAwIDQuNTIyIDYuMTk3IDkuNzE0IDkuNzE1eiIgZmlsbD0iI2ZmZiI+PC9wYXRoPjwvbWFzaz48ZyBtYXNrPSJ1cmwoI2xvYmUtaWNvbnMtYW50aWdyYXZpdHktMC1fUl8wXykiPjxnIGZpbHRlcj0idXJsKCNsb2JlLWljb25zLWFudGlncmF2aXR5LTEtX1JfMF8pIj48cGF0aCBkPSJNLTEuMDE4LTMuOTkyYy0uNDA4IDMuNTkxIDIuNjg2IDYuODkgNi45MSA3LjM3IDQuMjI1LjQ4IDcuOTgtMi4wNDMgOC4zODctNS42MzMuNDA4LTMuNTktMi42ODYtNi44OS02LjkxLTcuMzctNC4yMjUtLjQ3OS03Ljk4IDIuMDQzLTguMzg3IDUuNjMzeiIgZmlsbD0iI0ZGRTQzMiI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0yLV9SXzBfKSI+PHBhdGggZD0iTTE1LjI2OSA3Ljc0N2MxLjA1OCA0LjU1NyA1LjY5MSA3LjM3NCAxMC4zNDggNi4yOTMgNC42NTctMS4wODIgNy41NzUtNS42NTMgNi41MTYtMTAuMjEtMS4wNTgtNC41NTYtNS42OTEtNy4zNzQtMTAuMzQ4LTYuMjkyLTQuNjU3IDEuMDgyLTcuNTc1IDUuNjUzLTYuNTE2IDEwLjIxeiIgZmlsbD0iI0ZDNDEzRCI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0zLV9SXzBfKSI+PHBhdGggZD0iTS0xMi40NDMgMTAuODA0YzEuMzM4IDQuNzAzIDcuMzYgNy4xMSAxMy40NTMgNS4zNzggNi4wOTItMS43MzMgOS45NDctNi45NSA4LjYxLTExLjY1MkM4LjI4Mi0uMTczIDIuMjYtMi41OC0zLjgzMy0uODQ4LTkuOTI1Ljg4NC0xMy43OCA2LjEtMTIuNDQzIDEwLjgwNHoiIGZpbGw9IiMwMEI5NUMiPjwvcGF0aD48L2c+PGcgZmlsdGVyPSJ1cmwoI2xvYmUtaWNvbnMtYW50aWdyYXZpdHktNC1fUl8wXykiPjxwYXRoIGQ9Ik0tMTIuNDQzIDEwLjgwNGMxLjMzOCA0LjcwMyA3LjM2IDcuMTEgMTMuNDUzIDUuMzc4IDYuMDkyLTEuNzMzIDkuOTQ3LTYuOTUgOC42MS0xMS42NTJDOC4yODItLjE3MyAyLjI2LTIuNTgtMy44MzMtLjg0OC05LjkyNS44ODQtMTMuNzggNi4xLTEyLjQ0MyAxMC44MDR6IiBmaWxsPSIjMDBCOTVDIj48L3BhdGg+PC9nPjxnIGZpbHRlcj0idXJsKCNsb2JlLWljb25zLWFudGlncmF2aXR5LTUtX1JfMF8pIj48cGF0aCBkPSJNLTcuNjA4IDE0LjcwM2MzLjM1MiAzLjQyNCA5LjEyNiAzLjIwOCAxMi44OTYtLjQ4MyAzLjc3LTMuNjkgNC4xMDgtOS40NTkuNzU2LTEyLjg4M0MyLjY5LTIuMDg3LTMuMDgzLTEuODcxLTYuODUzIDEuODJjLTMuNzcgMy42OS00LjEwOCA5LjQ1OC0uNzU1IDEyLjg4M3oiIGZpbGw9IiMwMEI5NUMiPjwvcGF0aD48L2c+PGcgZmlsdGVyPSJ1cmwoI2xvYmUtaWNvbnMtYW50aWdyYXZpdHktNi1fUl8wXykiPjxwYXRoIGQ9Ik05LjkzMiAyNy42MTdjMS4wNCA0LjQ4MiA1LjM4NCA3LjMwMyA5LjcgNi4zIDQuMzE2LTEuMDAyIDYuOTcxLTUuNDQ4IDUuOTMtOS45My0xLjA0LTQuNDgzLTUuMzg0LTcuMzA0LTkuNy02LjMwMS00LjMxNiAxLjAwMi02Ljk3MSA1LjQ0OC01LjkzIDkuOTN6IiBmaWxsPSIjMzE4NkZGIj48L3BhdGg+PC9nPjxnIGZpbHRlcj0idXJsKCNsb2JlLWljb25zLWFudGlncmF2aXR5LTctX1JfMF8pIj48cGF0aCBkPSJNMi41NzItOC4xODVDLjM5Mi0zLjMyOSAyLjc3OCAyLjQ3MiA3LjkgNC43NzFjNS4xMjIgMi4zIDExLjA0Mi4yMjcgMTMuMjIyLTQuNjMgMi4xOC00Ljg1NS0uMjA1LTEwLjY1Ni01LjMyNy0xMi45NTUtNS4xMjItMi4zLTExLjA0Mi0uMjI3LTEzLjIyMiA0LjYzeiIgZmlsbD0iI0ZCQkMwNCI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS04LV9SXzBfKSI+PHBhdGggZD0iTS0zLjI2NyAzOC42ODZjLTUuMjc3LTIuMDcyIDMuNzQyLTE5LjExNyA1Ljk4NC0yNC44MyAyLjI0My01LjcxMiA4LjM0LTguNjY0IDEzLjYxNi02LjU5MiA1LjI3OCAyLjA3MSAxMS41MzMgMTMuNDgyIDkuMjkgMTkuMTk1LTIuMjQyIDUuNzEzLTIzLjYxMyAxNC4yOTgtMjguODkgMTIuMjI3eiIgZmlsbD0iIzMxODZGRiI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS05LV9SXzBfKSI+PHBhdGggZD0iTTI4LjcxIDE3LjQ3MWMtMS40MTMgMS42NDktNS4xLjgwOC04LjIzNi0xLjg3OC0zLjEzNS0yLjY4Ny00LjUzMS02LjIwMS0zLjExOC03Ljg1IDEuNDEyLTEuNjQ5IDUuMS0uODA4IDguMjM1IDEuODc4czQuNTMyIDYuMiAzLjExOSA3Ljg1eiIgZmlsbD0iIzc0OUJGRiI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0xMC1fUl8wXykiPjxwYXRoIGQ9Ik0xOC4xNjMgOS4wNzdjNS44MSAzLjkzIDEyLjUwMiA0LjE5IDE0Ljk0Ni41NzcgMi40NDMtMy42MTItLjI4Ny05LjcyNy02LjA5OC0xMy42NTgtNS44MS0zLjkzMS0xMi41MDItNC4xOS0xNC45NDYtLjU3Ny0yLjQ0MyAzLjYxMi4yODcgOS43MjcgNi4wOTggMTMuNjU4eiIgZmlsbD0iI0ZDNDEzRCI+PC9wYXRoPjwvZz48ZyBmaWx0ZXI9InVybCgjbG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0xMS1fUl8wXykiPjxwYXRoIGQ9Ik0tLjkxNSAyLjY4NGMtMS40NCAzLjQ3My0uOTcgNi45NjcgMS4wNSA3LjgwNCAyLjAyLjgzNyA0LjgyNC0xLjMgNi4yNjQtNC43NzIgMS40NC0zLjQ3My45Ny02Ljk2Ny0xLjA1LTcuODA0LTIuMDItLjgzNy00LjgyNCAxLjMtNi4yNjQgNC43NzJ6IiBmaWxsPSIjRkZFRTQ4Ij48L3BhdGg+PC9nPjwvZz48ZGVmcz48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjE3LjU4NyIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktMS1fUl8wXyIgd2lkdGg9IjE5LjgzOCIgeD0iLTMuMjg4IiB5PSItMTEuOTE3Ij48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSIxLjExNyI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjM4LjU2NSIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktMi1fUl8wXyIgd2lkdGg9IjM4LjkiIHg9IjQuMjUxIiB5PSItMTMuNDkzIj48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSI1LjQiPjwvZmVHYXVzc2lhbkJsdXI+PC9maWx0ZXI+PGZpbHRlciBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaGVpZ2h0PSIzNi41MTciIGlkPSJsb2JlLWljb25zLWFudGlncmF2aXR5LTMtX1JfMF8iIHdpZHRoPSI0MC45NTUiIHg9Ii0yMS44ODkiIHk9Ii0xMC41OTIiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ij48L2ZlRmxvb2Q+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIj48L2ZlQmxlbmQ+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl85NzdfMTE1IiBzdGREZXZpYXRpb249IjQuNTkxIj48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjxmaWx0ZXIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGhlaWdodD0iMzYuNTE3IiBpZD0ibG9iZS1pY29ucy1hbnRpZ3Jhdml0eS00LV9SXzBfIiB3aWR0aD0iNDAuOTU1IiB4PSItMjEuODg5IiB5PSItMTAuNTkyIj48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSI0LjU5MSI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjM2LjU5NSIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktNS1fUl8wXyIgd2lkdGg9IjM2LjYzMiIgeD0iLTE5LjA5OSIgeT0iLTEwLjI3OCI+PGZlRmxvb2QgZmxvb2Qtb3BhY2l0eT0iMCIgcmVzdWx0PSJCYWNrZ3JvdW5kSW1hZ2VGaXgiPjwvZmVGbG9vZD48ZmVCbGVuZCBpbj0iU291cmNlR3JhcGhpYyIgaW4yPSJCYWNrZ3JvdW5kSW1hZ2VGaXgiIHJlc3VsdD0ic2hhcGUiPjwvZmVCbGVuZD48ZmVHYXVzc2lhbkJsdXIgcmVzdWx0PSJlZmZlY3QxX2ZvcmVncm91bmRCbHVyXzk3N18xMTUiIHN0ZERldmlhdGlvbj0iNC41OTEiPjwvZmVHYXVzc2lhbkJsdXI+PC9maWx0ZXI+PGZpbHRlciBjb2xvci1pbnRlcnBvbGF0aW9uLWZpbHRlcnM9InNSR0IiIGZpbHRlclVuaXRzPSJ1c2VyU3BhY2VPblVzZSIgaGVpZ2h0PSIzNC4wODciIGlkPSJsb2JlLWljb25zLWFudGlncmF2aXR5LTYtX1JfMF8iIHdpZHRoPSIzMy41MzMiIHg9Ii45ODEiIHk9IjguNzU4Ij48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSI0LjM2MyI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjM1LjI3NiIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktNy1fUl8wXyIgd2lkdGg9IjM1Ljk3OCIgeD0iLTYuMTQzIiB5PSItMjEuNjU5Ij48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSIzLjk1NCI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjQ2LjUyMyIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktOC1fUl8wXyIgd2lkdGg9IjQ1LjExNCIgeD0iLTExLjk2IiB5PSItLjQ2Ij48ZmVGbG9vZCBmbG9vZC1vcGFjaXR5PSIwIiByZXN1bHQ9IkJhY2tncm91bmRJbWFnZUZpeCI+PC9mZUZsb29kPjxmZUJsZW5kIGluPSJTb3VyY2VHcmFwaGljIiBpbjI9IkJhY2tncm91bmRJbWFnZUZpeCIgcmVzdWx0PSJzaGFwZSI+PC9mZUJsZW5kPjxmZUdhdXNzaWFuQmx1ciByZXN1bHQ9ImVmZmVjdDFfZm9yZWdyb3VuZEJsdXJfOTc3XzExNSIgc3RkRGV2aWF0aW9uPSIzLjUzMSI+PC9mZUdhdXNzaWFuQmx1cj48L2ZpbHRlcj48ZmlsdGVyIGNvbG9yLWludGVycG9sYXRpb24tZmlsdGVycz0ic1JHQiIgZmlsdGVyVW5pdHM9InVzZXJTcGFjZU9uVXNlIiBoZWlnaHQ9IjI0LjA1NCIgaWQ9ImxvYmUtaWNvbnMtYW50aWdyYXZpdHktOS1fUl8wXyIgd2lkdGg9IjI1LjA5NCIgeD0iMTAuNDg1IiB5PSIuNTgiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ij48L2ZlRmxvb2Q+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIj48L2ZlQmxlbmQ+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl85NzdfMTE1IiBzdGREZXZpYXRpb249IjMuMTU5Ij48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjxmaWx0ZXIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGhlaWdodD0iMzAuMDA3IiBpZD0ibG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0xMC1fUl8wXyIgd2lkdGg9IjMzLjUwOCIgeD0iNS44MzMiIHk9Ii0xMi40NjciPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ij48L2ZlRmxvb2Q+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIj48L2ZlQmxlbmQ+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl85NzdfMTE1IiBzdGREZXZpYXRpb249IjIuNjY5Ij48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjxmaWx0ZXIgY29sb3ItaW50ZXJwb2xhdGlvbi1maWx0ZXJzPSJzUkdCIiBmaWx0ZXJVbml0cz0idXNlclNwYWNlT25Vc2UiIGhlaWdodD0iMjYuMTUxIiBpZD0ibG9iZS1pY29ucy1hbnRpZ3Jhdml0eS0xMS1fUl8wXyIgd2lkdGg9IjIyLjE5NCIgeD0iLTguMzU1IiB5PSItOC44NzYiPjxmZUZsb29kIGZsb29kLW9wYWNpdHk9IjAiIHJlc3VsdD0iQmFja2dyb3VuZEltYWdlRml4Ij48L2ZlRmxvb2Q+PGZlQmxlbmQgaW49IlNvdXJjZUdyYXBoaWMiIGluMj0iQmFja2dyb3VuZEltYWdlRml4IiByZXN1bHQ9InNoYXBlIj48L2ZlQmxlbmQ+PGZlR2F1c3NpYW5CbHVyIHJlc3VsdD0iZWZmZWN0MV9mb3JlZ3JvdW5kQmx1cl85NzdfMTE1IiBzdGREZXZpYXRpb249IjMuMzAzIj48L2ZlR2F1c3NpYW5CbHVyPjwvZmlsdGVyPjwvZGVmcz48L3N2Zz4=\">", "opencode": "<svg fill=\"currentColor\" fill-rule=\"evenodd\" height=\"1em\" style=\"flex:none;line-height:1\" viewBox=\"0 0 24 24\" width=\"1em\" xmlns=\"http://www.w3.org/2000/svg\"><title>opencode</title><path d=\"M16 6H8v12h8V6zm4 16H4V2h16v20z\"></path></svg>"};
+const PICO = '<svg viewBox="128 56 68 104" aria-hidden="true"><path fill="var(--beak)" d="M152 62L188 98A14.142 14.142 0 0 1 188 118L152 154A14.142 14.142 0 0 1 132 134L158 108L132 82A14.142 14.142 0 0 1 152 62Z"/></svg>';
+const NOMBRE = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', antigravity: 'Antigravity', opencode: 'OpenCode' };
+const ESTADO = { ready: 'Ready', signin: 'Not signed in', waiting: 'Finish in your browser…', missing: 'Not installed', installing: 'Installing…' };
+const HACER = { signin: 'Sign in', missing: 'Install' };
+const CARPETAS = [['tienda', '~/Projects/tienda'], ['portfolio', '~/Projects/portfolio'], ['notes-api', '~/Work/notes-api']];
+const IDEAS = ['Explain how this project is organized', 'Find a bug worth fixing today', 'Write the tests this project is missing'];
+const CON = { claude: 'ready', codex: 'signin', gemini: 'missing', antigravity: 'missing', opencode: 'missing' };
+const SIN = { claude: 'missing', codex: 'missing', gemini: 'missing', antigravity: 'missing', opencode: 'missing' };
+
+const h = new URLSearchParams(location.hash.slice(1));
+const e = { tema: h.get('tema') || 'sumi', pc: h.get('pc') || 'con', A: +(h.get('A') || 1), B: +(h.get('B') || 1), C: +(h.get('C') || 1), agente: 'claude', carpeta: 0, idea: 0 };
+let agentes = { ...(e.pc === 'sin' ? SIN : CON) };
+const $ = (s, r = document) => r.querySelector(s);
+const pato = p => `<span class="en-oscuro">${PATO[p].oscuro}</span><span class="en-claro">${PATO[p].claro}</span>`;
+const carpetas = () => e.pc === 'sin' ? [] : CARPETAS;
+const carpeta = () => (carpetas()[e.carpeta] || CARPETAS[0]);
+const listo = () => agentes[e.agente] === 'ready';
+const boton = () => listo() ? `Continue with ${NOMBRE[e.agente]}`
+  : HACER[agentes[e.agente]] ? (agentes[e.agente] === 'missing' ? `Install ${NOMBRE[e.agente]}` : `Sign in to ${NOMBRE[e.agente]}`)
+  : ESTADO[agentes[e.agente]];
+const barra = `<div class="barra"><span class="luces"><i></i><i></i><i></i></span><i></i>kuaky<button class="saltar">Skip for now</button></div>`;
+
+/* ── A ── */
+function pintaA() {
+  const p = e.A, w = $('#A');
+  if (!w.firstChild) {
+    w.innerHTML = barra + `<h3>Let’s put an agent to work</h3><div class="sub">Three stops. This line stays as the first one on your map.</div>
+      <div class="tronco"></div><div class="via falta"></div><div class="via hecha"></div><div class="pato"></div>
+      <div class="parada"></div><div class="parada"></div><div class="parada"></div>`;
+  }
+  const ancho = i => i + 1 === p ? 660 : 270;
+  const x = [150, 150 + ancho(0), 150 + ancho(0) + ancho(1)];
+  const cuerpos = [
+    `<div class="lista">${Object.keys(NOMBRE).map(k => `<div class="fila ${k === e.agente ? 'elegida' : ''}" data-elige="${k}"><span class="logo">${LOGO[k]}</span><b>${NOMBRE[k]}</b><span class="estado ${agentes[k]}">${ESTADO[agentes[k]]}</span>${HACER[agentes[k]] ? `<button class="hacer" data-hacer="${k}">${HACER[agentes[k]]}</button>` : ''}</div>`).join('')}</div>
+     <div class="pie"><button class="principal" data-sigue="A">${boton()}</button></div>`,
+    `<div class="lista">${carpetas().map(([n, r], i) => `<button class="fila ${i === e.carpeta ? 'elegida' : ''}" data-carpeta="${i}"><b>${n}</b><span class="estado">${r}</span></button>`).join('') || '<div class="estado">Pick the folder of a project you’re working on.</div>'}</div>
+     <div class="pie"><button class="principal" data-abre="A">${carpetas().length ? `Open ${carpeta()[0]}` : 'Choose a folder…'}</button>${carpetas().length ? '<button class="segundo" data-abre="A">Choose another folder…</button>' : ''}</div>`,
+    `<div class="caja">${IDEAS[e.idea]}</div><div class="lista" style="margin-top:10px">${IDEAS.map((t, i) => i === e.idea ? '' : `<button class="fila" data-idea="${i}"><span class="estado">${t}</span></button>`).join('')}</div>
+     <div class="pie"><button class="principal">Send to ${NOMBRE[e.agente]}</button></div>`];
+  const nombres = ['Agent', 'Folder', 'First message'], titulos = ['Pick your first agent', 'Open a project', 'Say what you need'];
+  const resumen = [NOMBRE[e.agente], carpeta()[0], ''];
+  w.querySelectorAll('.parada').forEach((d, i) => {
+    d.className = 'parada ' + (i + 1 < p ? 'hecho' : i + 1 === p ? 'actual' : '');
+    d.style.left = x[i] + 'px'; d.style.width = ancho(i) + 'px';
+    d.innerHTML = `<span class="punto"></span><span class="nombre">${i + 1 === p ? titulos[i] : nombres[i]}</span>` + (i + 1 < p ? `<div class="resumen">${resumen[i]}</div>` : i + 1 === p ? `<div class="cuerpo">${cuerpos[i]}</div>` : '');
+  });
+  $('.via.hecha', w).style.width = x[p - 1] - 96 + 'px';
+  const pd = $('.pato', w); pd.style.left = x[p - 1] - 20 + 'px'; pd.innerHTML = pato(p === 3 ? 'escribe' : agentes[e.agente] === 'installing' ? 'corre' : 'de-pie');
+}
+
+/* ── B ── */
+function pintaB() {
+  const p = e.B, w = $('#B');
+  if (!w.firstChild) {
+    w.innerHTML = `<svg class="forma cab" width="1" height="1"><path fill="var(--cabeza)" fill-rule="evenodd" d="M0 108A64 64 0 1 1 128 108A64 64 0 1 1 0 108ZM74 92A12 12 0 1 0 98 92A12 12 0 1 0 74 92Z"/></svg>
+      <svg class="forma pic" width="1" height="1"><path fill="var(--pico)" d="M152 62L188 98A14.142 14.142 0 0 1 188 118L152 154A14.142 14.142 0 0 1 132 134L158 108L132 82A14.142 14.142 0 0 1 152 62Z"/></svg>${barra}<div class="texto"></div><button class="raya"></button>`;
+  }
+  w.dataset.paso = p;
+  const t = (x, y, s) => `translate(${x}px, ${y}px) scale(${s})`;
+  $('.cab', w).style.transform = [t(-322, -78, 5), t(-1420, -458, 9), t(-1500, -900, 9)][p - 1];
+  $('.pic', w).style.transform = [t(-322, -78, 5), t(-1112, -458, 9), t(1400, -458, 9)][p - 1];
+  $('.texto', w).innerHTML = [
+    `<h3>Who’s going to work?</h3><p>kuaky uses the agents on your computer, with the plan you already have.</p>${Object.keys(NOMBRE).map(k => `<button class="grande ${k === e.agente ? 'elegida' : ''}" data-elige="${k}">${NOMBRE[k]}<small>${ESTADO[agentes[k]]}</small></button>`).join('')}`,
+    `<h3>Where do they work?</h3><p>Open the folder of a project. You can add more later.</p>${carpetas().map(([n, r], i) => `<button class="grande ${i === e.carpeta ? 'elegida' : ''}" data-carpeta="${i}">${n}<small>${r}</small></button>`).join('')}${carpetas().length ? '<button class="grande" data-abre="B">Another folder…</button>' : ''}`,
+    `<h3>What’s first?</h3><p>Write it your way, or take one of these.</p>${IDEAS.map((x, i) => i === e.idea ? '' : `<button class="grande" data-idea="${i}">${x}</button>`).join('')}<div class="escrito">${IDEAS[e.idea]}</div>`][p - 1];
+  const r = $('.raya', w);
+  r.textContent = [boton(), carpetas().length ? `Open ${carpeta()[0]}` : 'Choose a folder…', `Send to ${NOMBRE[e.agente]}`][p - 1];
+  r.dataset.sigue = p === 1 ? 'B' : ''; r.dataset.abre = p === 2 ? 'B' : '';
+}
+
+/* ── C ── */
+function pintaC() {
+  const p = e.C, w = $('#C');
+  const k = (t, c = '') => `<div class="l ${c}">${PICO}<span>${t}</span></div>`, tu = t => `<div class="l tuya"><span>${t}</span></div>`;
+  const hay = Object.values(agentes).filter(s => s !== 'missing').length;
+  const filas = {
+    1: Object.keys(NOMBRE).map((a, i) => `<button class="fila ${a === e.agente ? 'elegida' : ''}" data-elige="${a}"><kbd>${i + 1}</kbd><span class="n">${NOMBRE[a]}</span><span class="estado ${agentes[a]}">${ESTADO[agentes[a]]}</span></button>`),
+    2: carpetas().map(([n, r], i) => `<button class="fila ${i === e.carpeta ? 'elegida' : ''}" data-carpeta="${i}"><kbd>${i + 1}</kbd><span class="n">${n}</span><span class="estado">${r}</span></button>`),
+    3: IDEAS.map((x, i) => `<button class="fila ${i === e.idea ? 'elegida' : ''}" data-idea="${i}"><kbd>${i + 1}</kbd><span>${x}</span></button>`) };
+  const uno = k(hay ? `I looked around: ${hay} agent${hay > 1 ? 's' : ''} on this computer.` : 'No agents on this computer yet. I can install one.', p > 1 ? 'vieja' : '');
+  const dos = tu(NOMBRE[e.agente]) , tres = tu(carpeta()[1]);
+  const escrito = { 1: listo() ? NOMBRE[e.agente] : boton(), 2: carpetas().length ? carpeta()[1] : 'Choose a folder…', 3: IDEAS[e.idea] }[p];
+  w.innerHTML = barra + `<div class="charla">${uno}
+    ${p === 1 ? k(hay ? 'Which one do we start with?' : 'Which one do you want?', 'pregunta') : k('Which one do we start with?', 'vieja') + dos}
+    ${p === 2 ? k(carpetas().length ? 'Which folder? These are the ones you’ve used lately.' : 'Which folder do we open?', 'pregunta') : p > 2 ? k('Which folder?', 'vieja') + tres + k('Open, on branch main. What do you need?', 'pregunta') : ''}
+    <div class="tabla">${filas[p].join('')}</div></div>
+    <div class="pato">${pato(p === 1 ? (hay ? 'de-pie' : 'te-necesita') : p === 2 ? 'lee' : 'escribe')}</div>
+    <button class="escribe" ${p === 1 ? 'data-sigue="C"' : p === 2 ? 'data-abre="C"' : ''}><span>${escrito}</span><span class="cursor"></span><span class="enter">Press Enter</span></button>
+    <div class="ayuda">${p < 3 ? 'Up and down to choose, Enter to go on, Esc to skip' : 'From here on, this is your chat'}</div>`;
+}
+
+function pinta() {
+  document.documentElement.dataset.theme = e.tema;
+  document.querySelectorAll('[data-mando]').forEach(g => g.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(e[g.dataset.mando]) === b.dataset.v)));
+  pintaA(); pintaB(); pintaC();
+}
+function avanza(a) { // instala → pide sesión → queda listo
+  const pasos = { missing: ['installing', 'signin'], signin: ['waiting', 'ready'] }[agentes[a]];
+  if (!pasos) return;
+  e.agente = a; agentes[a] = pasos[0]; pinta();
+  setTimeout(() => { agentes[a] = pasos[1]; pinta(); }, 1400);
+}
+document.addEventListener('click', ev => {
+  const b = ev.target.closest('button, [data-elige]'); if (!b) return;
+  const d = b.dataset, g = b.closest('[data-mando]');
+  if (g) { const m = g.dataset.mando; e[m] = 'ABC'.includes(m) ? +d.v : d.v; if (m === 'pc') { agentes = { ...(d.v === 'sin' ? SIN : CON) }; e.agente = 'claude'; } }
+  else if (d.hacer) return avanza(d.hacer);
+  else if (d.elige) e.agente = d.elige;
+  else if (d.carpeta) e.carpeta = +d.carpeta;
+  else if (d.idea) e.idea = +d.idea;
+  else if (d.sigue) { if (!listo()) return avanza(e.agente); e[d.sigue] = 2; }
+  else if (d.abre) e[d.abre] = 3;
+  else return;
+  pinta();
+});
+const mide = new ResizeObserver(l => l.forEach(({ target: t }) => { t.firstElementChild.style.transform = `scale(${t.clientWidth / 1360})`; }));
+document.querySelectorAll('.marco').forEach(m => mide.observe(m));
+pinta();
+</script>
+</body>
+</html>

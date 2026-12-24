@@ -86,6 +86,10 @@ pub fn display_font() -> Option<gpui_kit::SharedString> {
     theme::with(|p| p.display_font.clone())
 }
 
+pub fn is_dark() -> bool {
+    theme::with(|p| p.appearance == theme::Appearance::Dark)
+}
+
 /// El tema pide el sol de acento junto al nombre de kuaky.
 pub fn brand_mark() -> bool {
     theme::with(|p| p.brand_mark)

@@ -36,55 +36,96 @@ pub enum Status {
 #[derive(Default)]
 pub struct Updates {
     status: Status,
+    /// Revisando o bajando ahora mismo.
+    busy: bool,
 }
 
 impl Global for Updates {}
+
+/// Todavía puede aparecer el Claude Code de los chats: se está revisando o bajando.
+pub fn is_busy(cx: &App) -> bool {
+    cx.try_global::<Updates>().is_some_and(|u| u.busy)
+}
 
 pub fn status(cx: &App) -> Status {
     cx.try_global::<Updates>().map(|u| u.status.clone()).unwrap_or_default()
 }
 
-fn set_status(status: Status, cx: &mut App) {
-    if self::status(cx) != status {
-        cx.set_global(Updates { status });
+fn set(status: Status, busy: bool, cx: &mut App) {
+    let now = cx.try_global::<Updates>();
+    if now.is_none_or(|u| u.status != status || u.busy != busy) {
+        cx.set_global(Updates { status, busy });
         cx.refresh_windows();
     }
 }
 
+/// Las capturas de desarrollo no bajan nada, salvo que se pida.
+fn is_off() -> bool {
+    std::env::var_os("KUAKY_SCREENSHOT").is_some() && std::env::var_os("KUAKY_DEMO_CLAUDE_UPDATE").is_none()
+}
+
 /// Empieza a revisar (una vez por proceso).
 pub fn ensure_started(cx: &mut App) {
-    if cx.has_global::<Updates>() {
+    if cx.has_global::<Loop>() {
         return;
     }
-    cx.set_global(Updates::default());
-    // Las capturas de desarrollo no bajan nada, salvo que se pida.
-    if std::env::var_os("KUAKY_SCREENSHOT").is_some() && std::env::var_os("KUAKY_DEMO_CLAUDE_UPDATE").is_none() {
+    cx.set_global(Loop);
+    if is_off() {
         return;
     }
     cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_secs(3)).await;
         cx.background_executor().spawn(async { remove_old(&kuaky_git::own_agents_dir().join(FOLDER)) }).await;
         loop {
-            if cx.update(|cx| crate::state::get(cx).settings.is_visible("claude")) {
-                match cx.background_executor().spawn(async { check() }).await {
-                    Ok(Some(release)) => {
-                        tracing::info!(version = release.version, "bajando la versión nueva de Claude Code");
-                        cx.update(|cx| set_status(Status::Downloading, cx));
-                        let result = cx.background_executor().spawn(async move { install(&release, &kuaky_git::own_agents_dir()) }).await;
-                        if let Err(err) = &result {
-                            tracing::warn!(err = format!("{err:#}"), "no se pudo actualizar Claude Code");
-                        }
-                        cx.update(|cx| set_status(result.map_or_else(|e| Status::Failed(format!("{e:#}")), |_| Status::Idle), cx));
-                    }
-                    Ok(None) => cx.update(|cx| set_status(Status::Idle, cx)),
-                    // Sin internet, por ejemplo: se sigue con la que hay.
-                    Err(err) => tracing::info!(err = format!("{err:#}"), "no se pudo revisar si hay otra versión de Claude Code"),
-                }
-            }
+            refresh(cx).await;
             cx.background_executor().timer(EVERY).await;
         }
     })
     .detach();
+}
+
+/// Ya se está revisando cada tanto.
+struct Loop;
+
+impl Global for Loop {}
+
+/// Revisa ya, sin esperar a la siguiente vuelta: Claude Code se acaba de instalar y sin su
+/// adaptador el primer chat no podría abrir.
+pub fn check_now(cx: &mut App) {
+    if !is_off() {
+        cx.spawn(async move |cx| refresh(cx).await).detach();
+    }
+}
+
+async fn refresh(cx: &mut AsyncApp) {
+    let start = cx.update(|cx| {
+        let start = !is_busy(cx) && crate::state::get(cx).settings.is_visible("claude");
+        if start {
+            set(status(cx), true, cx);
+        }
+        start
+    });
+    if !start {
+        return;
+    }
+    let done = match cx.background_executor().spawn(async { check() }).await {
+        Ok(Some(release)) => {
+            tracing::info!(version = release.version, "bajando la versión nueva de Claude Code");
+            cx.update(|cx| set(Status::Downloading, true, cx));
+            let result = cx.background_executor().spawn(async move { install(&release, &kuaky_git::own_agents_dir()) }).await;
+            if let Err(err) = &result {
+                tracing::warn!(err = format!("{err:#}"), "no se pudo actualizar Claude Code");
+            }
+            Some(result.map_or_else(|e| Status::Failed(format!("{e:#}")), |_| Status::Idle))
+        }
+        Ok(None) => Some(Status::Idle),
+        // Sin internet, por ejemplo: se sigue con la que hay.
+        Err(err) => {
+            tracing::info!(err = format!("{err:#}"), "no se pudo revisar si hay otra versión de Claude Code");
+            None
+        }
+    };
+    cx.update(|cx| set(done.unwrap_or_else(|| status(cx)), false, cx));
 }
 
 #[derive(Clone, Debug, PartialEq)]

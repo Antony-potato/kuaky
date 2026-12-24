@@ -176,7 +176,7 @@ impl Harness {
 
     /// Program and arguments for ACP chat mode (kept in code for future native agent UI).
     #[allow(dead_code)]
-    fn chat_command(self) -> Option<(PathBuf, Vec<String>)> {
+    pub(crate) fn chat_command(self) -> Option<(PathBuf, Vec<String>)> {
         let (program, args): (&str, &[&str]) = match self {
             Harness::Claude => ("claude-agent-acp", &[]),
             Harness::Codex => ("codex-acp", &[]),
@@ -1636,6 +1636,30 @@ impl ProjectView {
         } else {
             self.open_terminal(harness, window, cx);
         }
+    }
+
+    /// La primera sesión, desde la bienvenida: abre el agente y le manda `message`. Si su chat
+    /// todavía no se puede abrir, en una terminal.
+    pub fn start_with(&mut self, harness: Harness, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        let message = message.trim().to_string();
+        if self.opens_as_chat(harness, cx) || message.is_empty() {
+            self.launch(harness, window, cx);
+            let chat = self.active.and_then(|i| self.tabs.get(i)).and_then(|tab| match &tab.kind {
+                TabKind::Chat { view, .. } => Some(view.clone()),
+                _ => None,
+            });
+            if let Some(chat) = chat.filter(|_| !message.is_empty()) {
+                chat.update(cx, |v, cx| v.submit_text(message, cx));
+            }
+            return;
+        }
+        // Claude y Codex reciben el primer mensaje como argumento; a los demás se les deja escrito.
+        let as_arg = matches!(harness, Harness::Claude | Harness::Codex) && !message.starts_with('-');
+        let opts = match as_arg {
+            true => SpawnOpts { extra_args: Some(kuaky_git::shell_quote(&message)), ..Default::default() },
+            false => SpawnOpts { paste: Some(message), ..Default::default() },
+        };
+        self.spawn_terminal(harness, self.root.clone(), None, opts, window, cx);
     }
 
     /// Lista de agentes para empezar una sesión (como el + de Zed). Con `line`,

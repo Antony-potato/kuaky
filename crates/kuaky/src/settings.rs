@@ -168,15 +168,7 @@ impl SettingsView {
 
     fn detect(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async {
-                    Harness::AGENTS
-                        .into_iter()
-                        .filter_map(|h| Some((h, kuaky_git::find_agent(h.command()?)?)))
-                        .collect::<HashMap<_, _>>()
-                })
-                .await;
+            let found = cx.background_executor().spawn(async { crate::agents::detect(|_| None) }).await;
             this.update(cx, |this, cx| {
                 this.detected = found;
                 cx.notify();
@@ -188,35 +180,20 @@ impl SettingsView {
 
     /// Instala el agente con su instalador oficial y vuelve a buscarlo.
     fn install(&mut self, harness: Harness, cx: &mut Context<Self>) {
-        let Some((program, args)) = install_command(harness) else {
-            cx.open_url(ANTIGRAVITY_URL);
-            return;
-        };
-        if kuaky_git::find_program(program).is_none() {
-            let need = if program == "npm" { "Needs Node.js (nodejs.org)".into() } else { format!("Needs {program}") };
-            self.installing.insert(harness, Some(need));
-            cx.notify();
+        if !crate::agents::installs_here(harness) {
+            cx.open_url(crate::agents::ANTIGRAVITY_URL);
             return;
         }
         self.installing.insert(harness, None);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let out = kuaky_git::command(program).args(args).output().map_err(|e| e.to_string())?;
-                    if out.status.success() {
-                        return Ok(());
-                    }
-                    let err = String::from_utf8_lossy(&out.stderr);
-                    Err(err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("Install failed").trim().to_string())
-                })
-                .await;
+            let result = cx.background_executor().spawn(async move { crate::agents::install(harness) }).await;
             this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => {
                         this.installing.remove(&harness);
                         this.detect(cx);
+                        crate::claude_updates::check_now(cx);
                         cx.emit(SettingsEvent::Changed);
                     }
                     Err(e) => {
@@ -759,7 +736,7 @@ impl Render for SettingsView {
                                                             .cursor_pointer()
                                                             .hover(|d| d.bg(style::panel_hover()))
                                                             .child(icons::ui("download", px(12.), style::text()))
-                                                            .child(if install_command(harness).is_some() { "Install" } else { "Download" })
+                                                            .child(if crate::agents::installs_here(harness) { "Install" } else { "Download" })
                                                             .on_click(cx.listener(move |this, _, _, cx| this.install(harness, cx))),
                                                     ))
                                                     .child(
@@ -967,24 +944,10 @@ fn themes_folder_row(cx: &mut Context<SettingsView>) -> impl IntoElement {
 }
 
 /// Antigravity no tiene instalador por terminal: se descarga de su página.
-const ANTIGRAVITY_URL: &str = "https://antigravity.google";
-
-/// Instalador oficial de cada agente (sin pedir nada en la terminal).
 /// Vacío = 0 (sin límite); `None` si no es un número entero.
 fn parse_session_limit(text: &str) -> Option<u32> {
     let text = text.trim();
     if text.is_empty() { Some(0) } else { text.parse().ok() }
-}
-
-fn install_command(harness: Harness) -> Option<(&'static str, &'static [&'static str])> {
-    Some(match harness {
-        Harness::Claude if cfg!(windows) => ("powershell", &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://claude.ai/install.ps1 | iex"]),
-        Harness::Claude => ("bash", &["-c", "curl -fsSL https://claude.ai/install.sh | bash"]),
-        Harness::Codex => ("npm", &["install", "-g", "@openai/codex"]),
-        Harness::Gemini => ("npm", &["install", "-g", "@google/gemini-cli"]),
-        Harness::OpenCode => ("npm", &["install", "-g", "opencode-ai"]),
-        Harness::Antigravity | Harness::Shell => return None,
-    })
 }
 
 fn switch(on: bool) -> impl IntoElement {
