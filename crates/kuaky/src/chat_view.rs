@@ -1469,6 +1469,15 @@ impl ChatView {
         (!total.is_zero()).then_some(total)
     }
 
+    /// Los agentes de las capturas contestan al instante; esto pone lo que tardaría uno de verdad.
+    #[cfg(feature = "screenshot")]
+    pub fn demo_work_time(&mut self, time: Duration, cx: &mut Context<Self>) {
+        if let Some(turn) = self.turns.last_mut() {
+            turn.duration = Some(time);
+        }
+        cx.notify();
+    }
+
     pub fn push_notice(&mut self, text: String, cx: &mut Context<Self>) {
         self.current_turn().items.push(Item::Notice(text));
         cx.notify();

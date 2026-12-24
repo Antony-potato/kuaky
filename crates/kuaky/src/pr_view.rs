@@ -237,6 +237,12 @@ impl PrView {
         self.open_file = std::env::var("KUAKY_DEMO_PR_FILE").ok().map(Into::into);
     }
 
+    /// Deja abierto un archivo; sus cambios salen en cuanto carga el PR.
+    #[cfg(feature = "screenshot")]
+    pub fn demo_open_file(&mut self, path: &'static str) {
+        self.open_file = Some(path.into());
+    }
+
     /// Abre los cambios de un archivo debajo de él, o los cierra.
     fn toggle_file(&mut self, path: SharedString, cx: &mut Context<Self>) {
         let file = match &self.files {

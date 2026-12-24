@@ -1,0 +1,29 @@
+<!doctype html>
+<!-- La portada del README: portada.html?es-claro, es-oscuro, en-claro o en-oscuro. La toma portada.sh. -->
+<meta charset="utf-8">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Shippori+Mincho&display=block">
+<style>
+  /* Colores de docs/marca/MARCA.md */
+  :root { --fondo: #F3ECDD; --tinta: #1B1915; --pico: #B7791F; --raya: #C8371F; }
+  .oscuro { --fondo: #14120F; --tinta: #EFE8D8; --pico: #D99A3C; --raya: #D1402A; }
+  html { background: transparent; }
+  body { margin: 0; }
+  .cartel { position: relative; width: 1200px; height: 460px; border-radius: 16px; overflow: hidden; background: var(--fondo); color: var(--tinta); }
+  svg { display: block; position: absolute; }
+  .pato { left: -236px; top: -224px; width: 840px; height: 941px; }
+  .nombre { left: 648px; top: 104px; height: 86px; }
+  p { position: absolute; left: 646px; top: 236px; margin: 0; font: 400 41px/58px "Shippori Mincho"; white-space: pre; }
+  /* El cursor `_` del logo, con su proporción de 4 a 1. */
+  i { display: inline-block; width: 40px; height: 10px; margin-left: 10px; background: var(--raya); }
+</style>
+<div class="cartel">
+  <svg class="pato" viewBox="0 0 200 224"><path fill="var(--tinta)" fill-rule="evenodd" d="M0 108A64 64 0 1 1 128 108A64 64 0 1 1 0 108ZM74 92A12 12 0 1 0 98 92A12 12 0 1 0 74 92Z"/><path fill="var(--pico)" d="M152 62L188 98A14.142 14.142 0 0 1 188 118L152 154A14.142 14.142 0 0 1 132 134L158 108L132 82A14.142 14.142 0 0 1 152 62Z"/></svg>
+  <svg class="nombre" viewBox="0 0 668.4 224"><path fill="var(--tinta)" fill-rule="evenodd" d="M0 0H28V172H0ZM90 48L40 98A14.142 14.142 0 0 0 40 118L90 168A14.142 14.142 0 0 0 110 148L70 108L110 68A14.142 14.142 0 0 0 90 48ZM134.2 44H162.2V116A28 28 0 0 0 218.2 116V44H246.2V116A56 56 0 0 1 134.2 116ZM398.2 44V172H370.2V160.915A64 64 0 1 1 370.2 55.085V44ZM298.2 108A36 36 0 1 0 370.2 108A36 36 0 1 0 298.2 108ZM424.2 0H452.2V172H424.2ZM514.2 48L464.2 98A14.142 14.142 0 0 0 464.2 118L514.2 168A14.142 14.142 0 0 0 534.2 148L494.2 108L534.2 68A14.142 14.142 0 0 0 514.2 48ZM556.4 44H584.4V116A28 28 0 0 0 640.4 116V44H668.4V168A56 56 0 0 1 612.4 224H568.4V196H612.4A28 28 0 0 0 640.4 168V164.4A56 56 0 0 1 556.4 116Z"/></svg>
+  <p></p>
+</div>
+<script>
+  const [lengua, tema] = location.search.slice(1).split("-");
+  document.documentElement.lang = lengua;
+  document.documentElement.className = tema;
+  document.querySelector("p").innerHTML = { es: "Tus agentes trabajan.\nSi te necesitan, kuack.<i></i>", en: "Your agents work.\nIf they need you, quack.<i></i>" }[lengua];
+</script>

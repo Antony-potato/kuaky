@@ -560,14 +560,25 @@ impl ProjectView {
 
     #[cfg(feature = "screenshot")]
     pub(super) fn demo_compare(&mut self, start: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_compare_modal(window, cx);
-        let agents: Vec<Harness> = self.chat_targets(cx).into_iter().map(|a| a.harness).take(3).collect();
-        if let Some(m) = self.compare_modal.as_mut() {
-            m.picked = agents.into_iter().map(|h| (h, None)).collect();
-            m.input.clone().update(cx, |s, cx| s.set_value("[quick] Add a cache to the product search and test it", window, cx));
-        }
+        let agents = self.chat_targets(cx).into_iter().map(|a| (a.harness, None)).take(3).collect();
+        self.demo_fill_compare("[quick] Add a cache to the product search and test it", agents, window, cx);
         if start {
             self.start_comparison(window, cx);
+        }
+    }
+
+    #[cfg(feature = "screenshot")]
+    pub(super) fn demo_compare_on(&mut self, task: &str, picked: Vec<Pick>, window: &mut Window, cx: &mut Context<Self>) {
+        self.demo_fill_compare(task, picked, window, cx);
+        self.start_comparison(window, cx);
+    }
+
+    #[cfg(feature = "screenshot")]
+    fn demo_fill_compare(&mut self, task: &str, picked: Vec<Pick>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_compare_modal(window, cx);
+        if let Some(m) = self.compare_modal.as_mut() {
+            m.picked = picked;
+            m.input.clone().update(cx, |s, cx| s.set_value(task.to_string(), window, cx));
         }
     }
 }

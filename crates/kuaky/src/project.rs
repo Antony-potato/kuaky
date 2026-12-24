@@ -58,6 +58,9 @@ mod organizer;
 mod sections;
 #[path = "session_tree.rs"]
 mod session_tree;
+#[cfg(feature = "screenshot")]
+#[path = "showcase.rs"]
+mod showcase;
 #[path = "right_panel.rs"]
 mod right_panel;
 #[path = "rails.rs"]
@@ -1231,6 +1234,9 @@ impl ProjectView {
     /// Demo state for development screenshots.
     #[cfg(feature = "screenshot")]
     pub fn demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(scene) = std::env::var("KUAKY_DEMO_README") {
+            self.showcase(scene, window, cx);
+        }
         if let Ok(panel) = std::env::var("KUAKY_DEMO_PANEL") {
             // Varias separadas por coma; "none" pliega todas.
             state::update(cx, |s| s.right_open = Some(Vec::new()));
@@ -2036,6 +2042,10 @@ impl ProjectView {
     }
 
     fn notify(&mut self, title: String, message: String, is_active_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Una captura corre fuera de la pantalla: sus avisos le llegarían a quien usa la Mac.
+        if std::env::var_os("KUAKY_SCREENSHOT").is_some() {
+            return;
+        }
         let project = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let window_active = window.is_window_active();
         if !is_active_tab || !self.visible || !window_active {

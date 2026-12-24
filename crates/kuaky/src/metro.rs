@@ -1574,6 +1574,17 @@ impl ProjectView {
         cx.notify();
     }
 
+    /// El mapa con todas las líneas (también las terminadas) y una abierta.
+    #[cfg(feature = "screenshot")]
+    pub(super) fn demo_board(&mut self, line: String, zoom: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_board(Some(line), window, cx);
+        if let Some(b) = self.board.as_mut() {
+            b.filter = BoardFilter::All;
+            b.zoom = zoom;
+        }
+        cx.notify();
+    }
+
     /// Ficha "¿En qué me quedé?" de una línea.
     fn line_card(&self, line: &Line, trains: &HashMap<String, Train>, cx: &mut Context<Self>) -> AnyElement {
         let board = self.board.as_ref();

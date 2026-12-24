@@ -9,6 +9,8 @@ mod agents;
 mod app;
 mod app_icon;
 mod canvas_view;
+#[cfg(feature = "screenshot")]
+mod capture;
 mod chat_view;
 mod claude_updates;
 mod conflict_view;

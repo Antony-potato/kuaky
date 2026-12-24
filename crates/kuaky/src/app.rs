@@ -348,15 +348,9 @@ impl KuakyApp {
             .ok();
             cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
             cx.update(|window, cx| {
-                window.refresh();
-                let arena = window.draw(cx);
-                arena.clear(cx);
-                match window.render_to_image() {
-                    Ok(img) => match img.save(&path) {
-                        Ok(()) => tracing::info!(%path, "screenshot saved"),
-                        Err(err) => tracing::error!(%err, "failed to save screenshot"),
-                    },
-                    Err(err) => tracing::error!(%err, "failed to render screenshot"),
+                match crate::capture::save(&path, window, cx) {
+                    Ok(()) => tracing::info!(%path, "screenshot saved"),
+                    Err(err) => tracing::error!(%err, "failed to save screenshot"),
                 }
                 cx.quit();
             })
