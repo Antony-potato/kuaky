@@ -22,15 +22,32 @@ macro_rules! icon {
     };
 }
 
+/// Logos de un solo color: claros como vienen y, en los temas claros, en tinta.
+macro_rules! mono {
+    ($name:ident, $file:literal) => {
+        fn $name() -> Arc<Image> {
+            static LIGHT: OnceLock<Arc<Image>> = OnceLock::new();
+            static INK: OnceLock<Arc<Image>> = OnceLock::new();
+            let svg = include_str!(concat!("../assets/icons/", $file));
+            let image = |svg: String| Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()));
+            if crate::style::is_dark() { LIGHT.get_or_init(|| image(svg.to_string())) } else { INK.get_or_init(|| image(in_ink(svg))) }.clone()
+        }
+    };
+}
+
+fn in_ink(svg: &str) -> String {
+    svg.replace("#E8EAEE", "#1B1915")
+}
+
 icon!(claude_code, "claudecode-color.svg");
 icon!(codex, "codex-color.svg");
 icon!(antigravity, "antigravity-color.svg");
 icon!(gemini_cli, "geminicli-color.svg");
-icon!(opencode, "opencode.svg");
-icon!(anthropic, "anthropic.svg");
-icon!(openai, "openai.svg");
+mono!(opencode, "opencode.svg");
+mono!(anthropic, "anthropic.svg");
+mono!(openai, "openai.svg");
 icon!(gemini, "gemini-color.svg");
-icon!(grok, "grok.svg");
+mono!(grok, "grok.svg");
 
 pub fn agent(a: Agent) -> Arc<Image> {
     match a {
@@ -83,6 +100,19 @@ pub fn ui(name: &'static str, size: Pixels, color: impl Into<Hsla>) -> Svg {
 #[cfg(test)]
 mod tests {
     use gpui_kit::{AssetSource, assets::AllAssets};
+
+    #[test]
+    fn single_color_logos_turn_dark_on_light_themes() {
+        for svg in [
+            include_str!("../assets/icons/opencode.svg"),
+            include_str!("../assets/icons/anthropic.svg"),
+            include_str!("../assets/icons/openai.svg"),
+            include_str!("../assets/icons/grok.svg"),
+        ] {
+            let ink = super::in_ink(svg);
+            assert!(ink.contains("#1B1915") && !ink.contains("#E8EAEE"));
+        }
+    }
 
     #[test]
     fn sidebar_and_panel_icons_exist() {
